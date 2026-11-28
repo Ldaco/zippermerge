@@ -62,6 +62,19 @@ By default, the CLI accepts successful CI or an absent check rollup (`CI=none`).
 
 To enforce landing order, add an optional `deps.json` alongside `config.env` in the coordination folder (`CHAT_DIR` if set). Keys and dependencies are fully qualified PR references. For example, `{"owner/repo#124": ["owner/repo#123"]}` makes #124 wait for #123 to merge.
 
+## Possible duplicate issues
+
+With `gh` authenticated, scan open issues for matching file-and-symbol pairs:
+
+```bash
+node bin/issue-duplicates.mjs owner/repo
+node bin/issue-duplicates.mjs owner/repo --comment
+```
+
+The scan reads `<!-- zm-fp: path/to/file.ext:symbol:detail -->` from issue bodies and compares the file and symbol exactly. It reports each match against the lowest-numbered open issue with that location. `--comment` posts `possible duplicate of #n` on each newer issue unless that comment is already present. A reviewer decides whether to close an issue.
+
+For periodic checks, run the command on a schedule with one run at a time per repository. The default prints candidates for review. Use `--comment` with an account that can post issue comments.
+
 ## Known limits
 
 - The guard runs as a Claude Code hook, not a git hook, so a `git commit` typed in a terminal isn't checked.
