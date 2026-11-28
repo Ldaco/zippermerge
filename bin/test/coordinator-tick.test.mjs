@@ -69,7 +69,8 @@ function scratchBoard(t) {
 
   const log = path.join(root, 'log');
   function posts() {
-    return readdirSync(log).map((name) => readFileSync(path.join(log, name), 'utf8'));
+    return readdirSync(log).filter((name) => name.endsWith('.md'))
+      .map((name) => readFileSync(path.join(log, name), 'utf8'));
   }
   function run(mode = '', env = {}) {
     const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, tick, 'coordinator', '--require-ci'], {
