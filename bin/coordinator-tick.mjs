@@ -82,6 +82,77 @@ async function drainQueue(script, cap, notify) {
   return 0;
 }
 
+async function fetchBoard() {
+  for (let retries = 2; ; retries--) {
+    try {
+      return await fetch(boardUrl, { signal: AbortSignal.timeout(45000), redirect: 'error' });
+    } catch (error) {
+      if (!retries || error.cause?.code !== 'ECONNREFUSED') throw error;
+      await delay(2000);
+    }
+  }
+}
+
+async function pollPrs(state, notify, ciFlag) {
+  if (state.rateLimitUntil > Date.now()) {
+    console.log('coordinator: skipping during GitHub rate-limit backoff');
+    return 0;
+  }
+  const response = await fetchBoard();
+  if (!response.ok) throw new Error(`board returned HTTP ${response.status}`);
+  const { meta, prs } = await response.json();
+  if (prs?.rateLimited || Number(response.headers.get(PR_RATE_LIMIT_HEADER)) > Date.now()) {
+    console.log('coordinator: skipping during dashboard GitHub rate-limit backoff');
+    return 0;
+  }
+  if (meta?.stale === true) {
+    console.log('coordinator: waiting for a fresh dashboard snapshot');
+    return 0;
+  }
+  if (!prs?.fetchedAt || prs.error || !Array.isArray(prs.items)) throw new Error('board has no current pull request data');
+
+  const request = async (command) => {
+    if (state.rateLimitUntil > Date.now()) return { ok: false, err: 'GitHub rate-limit backoff active' };
+    const result = await requestPrApi(command);
+    state.rateLimitUntil = Math.max(state.rateLimitUntil, result.rateLimitUntil);
+    return result;
+  };
+  const owned = new Map(prs.items
+    .filter((pr) => pr && !pr.draft && typeof pr.owner === 'string' && slugPattern.test(pr.owner)
+      && Number.isInteger(pr.number) && pr.number > 0 && pr.number <= 2147483647)
+    .map((pr) => [String(pr.number), pr.owner]));
+  const verdicts = [];
+  const findingsByPr = new Map();
+  if (owned.size) {
+    const status = await runPrReady([...(ciFlag ? [ciFlag] : []), ...owned.keys()], {
+      request, stdout: (line) => verdicts.push(line),
+      onFindings: (number, findings) => findingsByPr.set(number, findings),
+    });
+    if (status === 2) return 2;
+  }
+  if (state.rateLimitUntil > Date.now()) {
+    await notify('backoff', 'note', 'Coordinator paused after a GitHub rate limit. It will retry after the backoff.');
+    return 0;
+  }
+  delete state.notices.backoff;
+  const activeNotices = new Set(owned.keys());
+  for (const [index, [number, owner]] of [...owned].entries()) {
+    const line = verdicts[index];
+    await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`);
+    for (const { id, login, url } of findingsByPr.get(number) ?? []) {
+      const key = `${number}:${id}`;
+      activeNotices.add(key);
+      await notify(key, 'note', `@${owner} Review findings from ${login} on ${PR_REPO}#${number} ${url}`);
+    }
+  }
+  for (const key of Object.keys(state.notices)) {
+    const number = key.split(':', 1)[0];
+    if (key === 'queue' || activeNotices.has(key) || (owned.has(number) && !findingsByPr.has(number))) continue;
+    delete state.notices[key];
+  }
+  return 0;
+}
+
 async function tick(args) {
   const [slug, ciFlag, extra] = args;
   const script = process.env.ZM_COORDINATOR_DRAIN_SCRIPT;
@@ -96,57 +167,27 @@ async function tick(args) {
   }
 
   const state = await loadState();
-  if (state.rateLimitUntil > Date.now()) {
-    console.log('coordinator: skipping during GitHub rate-limit backoff');
-    return 0;
-  }
-  const response = await fetch(boardUrl, { signal: AbortSignal.timeout(45000), redirect: 'error' });
-  if (!response.ok) throw new Error(`board returned HTTP ${response.status}`);
-  const { prs } = await response.json();
-  if (prs?.rateLimited || Number(response.headers.get(PR_RATE_LIMIT_HEADER)) > Date.now()) {
-    console.log('coordinator: skipping during dashboard GitHub rate-limit backoff');
-    return 0;
-  }
-  if (!prs?.fetchedAt || prs.error || !Array.isArray(prs.items)) throw new Error('board has no current pull request data');
-
   const notify = async (key, kind, text) => {
     if (state.notices[key] === text) return;
     await post(slug, kind, text);
     state.notices[key] = text;
   };
-  const request = async (command) => {
-    if (state.rateLimitUntil > Date.now()) return { ok: false, err: 'GitHub rate-limit backoff active' };
-    const result = await requestPrApi(command);
-    state.rateLimitUntil = Math.max(state.rateLimitUntil, result.rateLimitUntil);
-    return result;
-  };
-  const owned = new Map(prs.items
-    .filter((pr) => pr && !pr.draft && typeof pr.owner === 'string' && slugPattern.test(pr.owner)
-      && Number.isInteger(pr.number) && pr.number > 0 && pr.number <= 2147483647)
-    .map((pr) => [String(pr.number), pr.owner]));
-  const verdicts = [];
+  if (!script) delete state.notices.queue;
   try {
-    if (owned.size) {
-      const status = await runPrReady([...(ciFlag ? [ciFlag] : []), ...owned.keys()], {
-        request, stdout: (line) => verdicts.push(line),
-      });
-      if (status === 2) return 2;
+    const results = await Promise.allSettled([
+      pollPrs(state, notify, ciFlag),
+      script ? drainQueue(script, cap, notify) : 0,
+    ]);
+    let exitCode = 0;
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        console.error(`coordinator: ${result.reason.message}`);
+        exitCode = Math.max(exitCode, 1);
+      } else {
+        exitCode = Math.max(exitCode, result.value);
+      }
     }
-    if (state.rateLimitUntil > Date.now()) {
-      await notify('backoff', 'note', 'Coordinator paused after a GitHub rate limit. It will retry after the backoff.');
-      return 0;
-    }
-    delete state.notices.backoff;
-    for (const [index, [number, owner]] of [...owned].entries()) {
-      const line = verdicts[index];
-      await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`);
-    }
-    for (const key of Object.keys(state.notices)) {
-      if (key !== 'queue' && !owned.has(key)) delete state.notices[key];
-    }
-    if (script) return await drainQueue(script, cap, notify);
-    delete state.notices.queue;
-    return 0;
+    return exitCode;
   } finally {
     await saveState(state);
   }

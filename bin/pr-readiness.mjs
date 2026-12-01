@@ -17,7 +17,7 @@ const THREADS = `
 `;
 const REVIEWS = `
   ${PAGE_INFO}
-  nodes { id state body submittedAt author { login } commit { oid } }
+  nodes { id url state body submittedAt author { login } commit { oid } }
 `;
 
 function pullRequestQuery(fields, paginated = false) {
@@ -78,9 +78,16 @@ async function fetchPullRequest(repo, number, query, cursor, request) {
   return data.pullRequest;
 }
 
+function bodyVerdict(body) {
+  const headline = body.split(/\r?\n/, 1)[0].replaceAll('*', '').replace(/^#+\s+/, '');
+  return /(?:^|\s[-–—]\s+)verdict:\s*(findings|no findings)[.!]?\s*$/i.exec(headline)?.[1].toLowerCase();
+}
+
 async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
   const decisions = new Map();
   const changesRequestedBy = new Set();
+  const findingsById = new Map();
+  const findingsClearedAt = new Map();
   let realReviews = 0;
   for await (const reviews of reviewPages) {
     for (const review of reviews) {
@@ -91,18 +98,34 @@ async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
       }
 
       const login = review.author?.login;
+      const reviewer = login?.toLowerCase();
+      if (reviewer === prAuthor) continue;
+      const body = review.body.trim();
+      const verdict = bodyVerdict(body);
+      const currentHead = review.commit?.oid === head;
+      const submittedAt = Date.parse(review.submittedAt);
+      const clearsFindings = reviewer && currentHead && (
+        state === 'APPROVED' || (state === 'COMMENTED' && verdict === 'no findings')
+      );
+      if (verdict === 'findings') {
+        if (!review.id || !review.url || !Number.isFinite(submittedAt)) {
+          throw new Error('GitHub returned incomplete review findings data');
+        }
+        findingsById.set(review.id, { id: review.id, url: review.url, login: login ?? 'unknown reviewer', reviewer, submittedAt });
+      } else if (clearsFindings) {
+        if (!Number.isFinite(submittedAt)) throw new Error(`GitHub returned no submission time for a review by ${login}`);
+        findingsClearedAt.set(reviewer, Math.max(findingsClearedAt.get(reviewer) ?? -Infinity, submittedAt));
+      }
+
       if (!login) {
         if (state === 'CHANGES_REQUESTED') changesRequestedBy.add('unknown reviewer');
         continue;
       }
-      const reviewer = login.toLowerCase();
-      if (reviewer === prAuthor) continue;
-      if (review.commit?.oid === head && state !== 'CHANGES_REQUESTED' && (review.body.trim() || inlineReviews.has(review.id))) {
+      if (currentHead && state !== 'CHANGES_REQUESTED' && verdict !== 'findings' && (body || inlineReviews.has(review.id))) {
         realReviews++;
       }
       // A push or a comment doesn't supersede a reviewer's change request.
       if (state === 'COMMENTED') continue;
-      const submittedAt = Date.parse(review.submittedAt);
       if (!Number.isFinite(submittedAt)) throw new Error(`GitHub returned no submission time for a review by ${login}`);
       const previous = decisions.get(reviewer);
       if (!previous || submittedAt > previous.submittedAt || (submittedAt === previous.submittedAt && state === 'CHANGES_REQUESTED')) {
@@ -113,7 +136,9 @@ async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
   for (const { login, state } of decisions.values()) {
     if (state === 'CHANGES_REQUESTED') changesRequestedBy.add(login);
   }
-  return { realReviews, changesRequestedBy: [...changesRequestedBy] };
+  const findings = [...findingsById.values()]
+    .filter(({ reviewer, submittedAt }) => submittedAt >= (findingsClearedAt.get(reviewer) ?? -Infinity));
+  return { realReviews, changesRequestedBy: [...changesRequestedBy], findings };
 }
 
 async function checkReadiness(repo, number, { dependencies, request, requireCi }) {
@@ -152,9 +177,12 @@ async function checkReadiness(repo, number, { dependencies, request, requireCi }
     }
   }
 
-  const { realReviews, changesRequestedBy } = await summarizeReviews(pages('reviews', REVIEWS_QUERY), head, author.toLowerCase(), inlineReviews);
+  const { realReviews, changesRequestedBy, findings } = await summarizeReviews(
+    pages('reviews', REVIEWS_QUERY), head, author.toLowerCase(), inlineReviews,
+  );
 
   const reasons = [];
+  if (findings.length) reasons.push(`review findings from ${[...new Set(findings.map(({ login }) => login))].join(', ')}`);
   if (pr.state !== 'OPEN') reasons.push(`PR state ${pr.state ?? 'unknown'}`);
   if (pr.isDraft !== false) reasons.push(pr.isDraft === true ? 'draft' : 'draft status unknown');
   if (!realReviews) reasons.push('no real review on current head');
@@ -169,11 +197,11 @@ async function checkReadiness(repo, number, { dependencies, request, requireCi }
     const required = await fetchPullRequest(dependencyRepo, dependencyNumber, MERGED_QUERY, null, request);
     if (required.merged !== true) reasons.push(`waits for ${dependency} to merge`);
   }
-  return { head, ci, realReviews, reasons };
+  return { head, ci, realReviews, reasons, findings };
 }
 
 export async function runPrReady(args, {
-  repo = PR_REPO, chatRoot = CHAT_ROOT, request, stdout = console.log, stderr = console.error,
+  repo = PR_REPO, chatRoot = CHAT_ROOT, request, stdout = console.log, stderr = console.error, onFindings,
 } = {}) {
   const requireCi = args[0] === '--require-ci';
   const positional = requireCi ? args.slice(1) : args;
@@ -200,9 +228,10 @@ export async function runPrReady(args, {
     try {
       if (configError) throw configError;
       const required = dependencies.get(ref.toLowerCase()) ?? [];
-      const { head, ci, realReviews, reasons } = await checkReadiness(target, number, {
+      const { head, ci, realReviews, reasons, findings } = await checkReadiness(target, number, {
         dependencies: required, request, requireCi,
       });
+      onFindings?.(number, findings);
       if (reasons.length) {
         stdout(`NOT READY ${ref} - ${reasons.join('; ')}`);
         exitCode = 1;

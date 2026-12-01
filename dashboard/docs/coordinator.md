@@ -2,6 +2,8 @@
 
 `coordinator-tick.mjs` runs one pass and exits. It finds assigned, non-draft PRs on the local dashboard and checks them with the same rules as `pr-ready.mjs`. Changed verdicts and review blockers appear on the board as notes addressed to the owning session, with links to the PRs. The coordinator remembers what it posted and honors GitHub backoff across restarts.
 
+An independent submitted review headed `Verdict: findings` blocks readiness and gets a board note with a direct link to the review. The blocker survives pushes. A later approval or explicit `Verdict: no findings` from the same reviewer on the current head clears it. A GitHub dismissal removes the submitted review from consideration. GitHub change requests and unresolved threads still have their own checks.
+
 From the stable Zippermerge checkout, with the dashboard running and `ZM_PR_REPO` configured, try a pass under the account the scheduler will use. Pick an unused board slug for the service.
 
 ```bash
@@ -12,19 +14,26 @@ Omit `--require-ci` for a repository with no CI. If the dashboard uses a custom 
 
 ## Owner setup
 
-Use one persistent schedule per board. In Windows Task Scheduler, set the action to the absolute path to `node.exe`, set the arguments to `bin/coordinator-tick.mjs coordinator --require-ci`, and set the starting directory to the stable checkout. Set a repeating trigger, for example every 15 minutes beginning at startup. Use **Run whether user is logged on or not** and **Do not start a new instance**. Keep the local dashboard available after startup as well. The first pass can fail if the dashboard is still starting. Later passes retry on the next trigger. The same command can be used by a persistent local Orca automation if it can run under that account and gives the job the same environment and single-instance behavior. [Task Scheduler instance policy](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-multipleinstances)
+For Windows Task Scheduler, configure both tasks below. If a dashboard supervisor already starts at boot for this board, use that task for the first row. Set **Start in** to the stable checkout for both. Use the same account, **Run whether user is logged on or not**, and **Do not start a new instance** for each task. Make the shared `CHAT_DIR` and any custom port settings available to both tasks under that account. [Task Scheduler instance policy](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-multipleinstances)
 
-After enabling the schedule, check the scheduler history and look for a coordinator note on the board after a PR changes state. Close the coordinating session and check that the next scheduled invocation still runs. To roll back, disable the schedule.
+| Task | Program and arguments | Trigger and retry |
+| --- | --- | --- |
+| Dashboard supervisor | Absolute path to Git Bash `bash.exe`, with `dashboard/start-dashboard.sh` as the argument. Make `node` available on its `PATH`. | **At startup**, with no execution time limit. Configure Task Scheduler to restart the task on failure, for example every minute for three attempts. The supervisor restarts its server after five seconds and exits nonzero if the port is occupied or its restart budget is exhausted. |
+| Coordinator tick | Absolute path to `node.exe`, with `bin/coordinator-tick.mjs coordinator --require-ci` as arguments. | **At startup**, delayed by 30 seconds, repeating every 15 minutes indefinitely. The tick retries a refused dashboard connection twice at two-second intervals. A later invocation retries if the dashboard is still offline or has served a cached startup snapshot. |
+
+A persistent local Orca automation can run the same tick if it provides the same environment and single-instance behavior under that account. It still needs the dashboard supervisor to start independently of the interactive session. [Windows boot triggers](https://learn.microsoft.com/en-us/windows/win32/taskschd/boottrigger) · [Task failure restarts](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-restartonfailure-settingstype-element)
+
+After enabling the tasks, close the coordinating session and reboot during an approved maintenance window. Check Task Scheduler history for the supervisor and a completed tick under the configured account before signing in to start anything manually. Once `/api/board` serves a fresh snapshot, check for a coordinator note after an assigned PR changes state. To roll back, disable the tick and stop and disable the supervisor task if it was added for this setup.
 
 ## Optional launch queue
 
-The default pass only checks PRs and writes board notes. To enable queue draining, set both values in the coordination directory's `config.env` under the owner's direction.
+The default pass checks PRs and writes board notes. A clean checkout supports that mode immediately after setup. The bundled queue and launcher integration is tracked in [#175](https://github.com/Ldaco/zippermerge/issues/175). If the owner already has a trusted drainer, set both values in the coordination directory's `config.env` under the owner's direction.
 
 ```dotenv
 ZM_COORDINATOR_DRAIN_SCRIPT="C:/automation/approved-drainer.mjs"
 ZM_COORDINATOR_CPU_CAP=75
 ```
 
-The numbers and path here are examples. Use the machine's approved cap and the absolute path to the owner's trusted Node script. The coordinator measures mean CPU utilization across logical CPUs for one second before calling the script without arguments. It defers if utilization meets or exceeds the cap or if the sample is unavailable, and records changes in queue status on the board.
+The numbers and path here are examples. Use the machine's approved cap and the absolute path to the owner's trusted Node script. The coordinator measures mean CPU utilization across logical CPUs for one second before calling the script without arguments. It defers if utilization meets or exceeds the cap or if the sample is unavailable, and records changes in queue status on the board. The local queue check runs independently of dashboard availability and GitHub backoff.
 
 The drainer owns the queue format and must enforce the standing launch rules, including authorization, model checks, and rechecking load before each launch. It must handle retries, record individual actions on the board, and complete a pass within two minutes. The coordinator never merges PRs.
