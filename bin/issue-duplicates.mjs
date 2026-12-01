@@ -37,6 +37,19 @@ function reportSection(sections, name) {
   return sections.find((section) => heading.test(section))?.replace(heading, '') ?? '';
 }
 
+function summaryCommand(summary, span) {
+  if (!span) return null;
+  const prefix = summary.slice(0, span.start).trim();
+  const statesFailure = /^running$/i.test(prefix) &&
+    /^[\t ]+(?:fails?|crashes?|hangs?)\b/i.test(summary.slice(span.end));
+  if (prefix && !statesFailure) return null;
+
+  const command = /^(?:(?:bash|sh)[\t ]+)?([^\s]+)[\t ]+([^\s]+)/.exec(span.value);
+  if (!command || !symbolName.test(command[2])) return null;
+  const file = locationFile(command[1]);
+  return file ? { file, symbol: command[2] } : null;
+}
+
 function locations(body) {
   const locationsByKey = new Map();
   const add = (file, symbol) => {
@@ -56,15 +69,19 @@ function locations(body) {
   }
   const hasFingerprint = fingerprintFiles.size > 0;
 
-  // A Summary command can add a symbol for a fingerprinted file.
   const sections = body.split(/^ {0,3}#{1,6}[\t ]+/m).slice(1);
   const summary = reportSection(sections, 'Summary');
-  const summarySpans = codeSpans(summary);
-  for (const { value } of summarySpans) {
-    const command = /^(?:(?:bash|sh)[\t ]+)?([^\s]+)[\t ]+([^\s]+)/.exec(value);
-    if (!command || !symbolName.test(command[2])) continue;
-    const file = locationFile(command[1]);
-    if (!hasFingerprint || fingerprintFiles.has(file)) add(file, command[2]);
+  const where = reportSection(sections, 'Where');
+  const leading = codeSpans(summary)[0];
+  const whereSpans = codeSpans(where).map((span) => ({ ...span, file: citedFile(span.value) }));
+  const whereFiles = new Set(whereSpans.map(({ file }) => file).filter(Boolean));
+
+  const command = summaryCommand(summary, leading);
+  if (command) {
+    const { file, symbol } = command;
+    const agreesWithFingerprint = !hasFingerprint || fingerprintFiles.has(file);
+    const agreesWithWhere = whereFiles.size === 0 || whereFiles.has(file);
+    if (agreesWithFingerprint && agreesWithWhere) add(file, symbol);
   }
 
   if (!hasFingerprint) {
@@ -80,11 +97,8 @@ function locations(body) {
     }
   }
 
-  const where = reportSection(sections, 'Where');
-
   // Neighboring code spans in Where give an explicit pair in either order.
   const adjacentReferences = /^(?:[\t ]+|[\t ]*[,:(@–—][\t ]*|[\t ]+(?:in|at)[\t ]+)$/i;
-  const whereSpans = codeSpans(where).map((span) => ({ ...span, file: citedFile(span.value) }));
   for (let i = 1; i < whereSpans.length; i += 1) {
     const before = whereSpans[i - 1];
     const after = whereSpans[i];
@@ -99,13 +113,10 @@ function locations(body) {
   }
 
   // Infer the link across sections only when neither section names an explicit pair.
-  const leading = summarySpans[0];
-  if (locationsByKey.size === 0 && leading && symbolName.test(leading.value) && !summary.slice(0, leading.start).trim()) {
-    const files = new Set(whereSpans.map(({ file }) => file).filter(Boolean));
-    if (files.size === 1) {
-      const [file] = files;
-      add(file, leading.value);
-    }
+  if (locationsByKey.size === 0 && whereFiles.size === 1 && leading &&
+      symbolName.test(leading.value) && !summary.slice(0, leading.start).trim()) {
+    const [file] = whereFiles;
+    if (file !== leading.value) add(file, leading.value);
   }
   return locationsByKey;
 }
