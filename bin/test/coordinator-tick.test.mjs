@@ -506,7 +506,7 @@ test('an undelivered notice is visible to a reader who advances their marker dur
   assert.equal(interrupted.status, 72, interrupted.stderr);
   assert.deepEqual(posts(), []);
   const checkpoint = JSON.parse(readFileSync(path.join(root, 'state', 'coordinator-tick.json'), 'utf8'));
-  assert.match(checkpoint.deliveries['123'].id, /^20261201T180000Z-/);
+  assert.match(checkpoint.deliveries['123'].id, /^\d{1,39}$/);
 
   chat('post', 'another-agent', 'note', 'A newer board entry', '--delivery-id', '20261201T180100Z-1');
   assert.match(chat('new', 'agent'), /A newer board entry/);

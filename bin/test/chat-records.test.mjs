@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const script = fileURLToPath(new URL('../../chat.sh', import.meta.url)).replaceAll('\\', '/');
 
@@ -147,20 +148,43 @@ test('new prints a long post in full before marking it read', (t) => {
 
 test('a delivery ID publishes one log record and survives archival', (t) => {
   const { chat, ok, run } = scratchBoard(t);
-  const stamp = '20000101T000000Z';
-  const post = ['post', 'writer', 'note', 'notice text', '--delivery-id', `${stamp}-42`];
-  const name = `${stamp}_writer_note-42.md`;
-  const record = 'from: writer\nkind: note\nat: 2000-01-01T00:00:00Z\n\nnotice text\n';
-  assert.equal(ok(...post).trim(), `POSTED log/${name}`);
-  assert.equal(ok(...post).trim(), `POSTED log/${name}`);
-  assert.equal(readFileSync(path.join(chat, 'log', name), 'utf8'), record);
+  const post = ['post', 'writer', 'note', 'notice text', '--delivery-id', '20000101T000000Z-42'];
+  const first = ok(...post).trim();
+  const name = /^POSTED log\/(\d{8}T\d{6}Z_writer_note-42\.md)$/.exec(first)?.[1];
+  assert.ok(name, first);
+  assert.ok(!name.startsWith('20000101T000000Z'));
+  assert.equal(ok(...post).trim(), first);
+  const record = readFileSync(path.join(chat, 'log', name), 'utf8');
+  assert.match(record, /^from: writer\nkind: note\nat: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\n\nnotice text\n$/);
   assert.deepEqual(readdirSync(path.join(chat, 'log')).sort(), [name, 'archive']);
 
-  ok('archive');
+  renameSync(path.join(chat, 'log', name), path.join(chat, 'log', 'archive', name));
   ok(...post);
   const conflicting = [...post];
   conflicting[3] = 'different text';
   assert.equal(run(...conflicting).status, 1);
   assert.deepEqual(readdirSync(path.join(chat, 'log')), ['archive']);
   assert.equal(readFileSync(path.join(chat, 'log', 'archive', name), 'utf8'), record);
+});
+
+test('concurrent publishers with different clocks append only one record for an ID', async (t) => {
+  const { chat, ok } = scratchBoard(t);
+  const bashEnv = path.join(chat, 'publisher.sh').replaceAll('\\', '/');
+  writeFileSync(bashEnv, [
+    'date() {',
+    '  if [ "$*" = "-u +%Y%m%dT%H%M%SZ" ]; then printf "%s\\n" "$TEST_STAMP"; else command date "$@"; fi',
+    '}',
+    'ln() { sleep 0.25; command ln "$@"; }',
+  ].join('\n'));
+  const run = promisify(execFile);
+  const publish = (stamp) => run('bash', [script, 'post', 'writer', 'note', 'shared notice', '--delivery-id', '123456789'], {
+    timeout: 15000, windowsHide: true,
+    env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human', BASH_ENV: bashEnv, TEST_STAMP: stamp },
+  });
+  const [first, second] = await Promise.all([publish('20261201T000000Z'), publish('20261201T000001Z')]);
+  assert.equal(first.stdout, second.stdout);
+  assert.match(first.stdout, /POSTED log\/20261201T00000[01]Z_writer_note-123456789\.md/);
+  assert.equal(readdirSync(path.join(chat, 'log')).filter((name) => name.endsWith('.md')).length, 1);
+  assert.match(ok('new', 'reader'), /shared notice/);
+  assert.match(ok('new', 'reader'), /NOTHING NEW/);
 });

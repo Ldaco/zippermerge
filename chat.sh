@@ -402,33 +402,49 @@ ensure_dirs() {
 }
 
 publish_delivery() (
-  local file=$1 record=$2 archived="$D/log/archive/${1##*/}" tmp
+  local slug=$1 kind=$2 body=$3 nonce=$4 extra=$5 file="" candidate s at tmp
+  # Keep the ID check and append together, including when an older publisher
+  # survives a restart. Readers and archival also take this gate.
+  lock_gate log-publication
+  for candidate in "$D"/log/????????T??????Z_"$slug"_"$kind"-"$nonce".md \
+    "$D"/log/archive/????????T??????Z_"$slug"_"$kind"-"$nonce".md; do
+    if [ -f "$candidate" ] && valid_log_name "${candidate##*/}"; then
+      file=$candidate
+      break
+    fi
+  done
+  if [ -n "$file" ]; then
+    s=${file##*/}; s=${s%%_*}
+  else
+    s=$(stamp)
+    file="$D/log/${s}_${slug}_${kind}-${nonce}.md"
+  fi
+  at="${s:0:4}-${s:4:2}-${s:6:2}T${s:9:2}:${s:11:2}:${s:13:2}Z"
   tmp=$(mktemp "$D/log/.post.XXXXXX") || die "could not prepare log entry"
   trap 'rm -f -- "$tmp"' EXIT
-  printf '%s\n' "$record" > "$tmp" || die "could not write prepared log entry"
-  # Link the completed record into the log without overwriting a previous delivery.
-  if [ ! -e "$file" ] && [ ! -e "$archived" ] && ln -- "$tmp" "$file" 2>/dev/null; then return; fi
-  cmp -s -- "$tmp" "$file" || cmp -s -- "$tmp" "$archived" || die "could not publish log delivery ${file##*/}"
+  printf '%s\n' "from: $slug
+kind: $kind
+at: $at${extra}
+
+$body" > "$tmp" || die "could not write prepared log entry"
+  if [ -f "$file" ]; then
+    cmp -s -- "$tmp" "$file" || die "could not publish log delivery ${file##*/}"
+  else
+    # Link the completed record into the log without overwriting another entry.
+    ln -- "$tmp" "$file" || die "could not publish log delivery ${file##*/}"
+  fi
+  echo "POSTED log/${file##*/}"
 )
 
 do_post() { # slug kind body [re-logfile] [delivery-id]
-  local slug=$1 kind=$2 body=$3 re=${4:-} delivery=${5:-} s f n=0 extra="" at
+  local slug=$1 kind=$2 body=$3 re=${4:-} delivery=${5:-} s f n=0 extra=""
   valid_slug "$slug"
   if [ -n "$re" ]; then extra="
 re: $re"; fi
   in_list "$kind" $KINDS || die "kind must be one of: $KINDS"
   if [ -n "$delivery" ]; then
-    [[ "$delivery" =~ ^([0-9]{8}T[0-9]{6}Z)-([0-9]{1,39})$ ]] || die "invalid log delivery ID"
-    s=${BASH_REMATCH[1]}
-    f="$D/log/${s}_${slug}_${kind}-${BASH_REMATCH[2]}.md"
-    valid_log_name "${f##*/}" || die "invalid log delivery name"
-    at="${s:0:4}-${s:4:2}-${s:6:2}T${s:9:2}:${s:11:2}:${s:13:2}Z"
-    publish_delivery "$f" "from: $slug
-kind: $kind
-at: $at${extra}
-
-$body"
-    echo "POSTED log/${f##*/}"
+    [[ "$delivery" =~ ^([0-9]{8}T[0-9]{6}Z-)?([0-9]{1,39})$ ]] || die "invalid log delivery ID"
+    publish_delivery "$slug" "$kind" "$body" "${BASH_REMATCH[2]}" "$extra"
     return
   fi
   s=$(stamp)
@@ -725,6 +741,8 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
   new)
     need $# 1
     slug=$1; valid_slug "$slug"
+    # A reader cannot advance its marker between a keyed post's stamp and append.
+    lock_gate log-publication
     mark="$D/.lastread/$slug"; seen=""
     if [ -f "$mark" ]; then
       while IFS= read -r b || [ -n "$b" ]; do
@@ -868,6 +886,7 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
     ;;
 
   archive)
+    lock_gate log-publication
     # Some BSD versions use -d to set the daylight saving time flag.
     cutoff=$(date -u -v-3d +%Y%m%dT%H%M%SZ 2>/dev/null || date -u -d '3 days ago' +%Y%m%dT%H%M%SZ)
     moved=0

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { cpus } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -41,21 +41,23 @@ async function saveState(state) {
 }
 
 function newDeliveryId() {
-  const stamp = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z').replace(/[-:]/g, '');
-  return `${stamp}-${BigInt(`0x${randomUUID().replaceAll('-', '')}`)}`;
+  return BigInt(`0x${randomUUID().replaceAll('-', '')}`).toString();
 }
 
 async function restoreDeliveredNotices(state) {
   for (const [key, { id, slug, kind, text }] of Object.entries(state.deliveries)) {
-    const match = /^(\d{8}T\d{6}Z)-(\d{1,39})$/.exec(id);
+    const match = /^(?:\d{8}T\d{6}Z-)?(\d{1,39})$/.exec(id);
     if (!match || !slugPattern.test(slug) || !['note', 'alert'].includes(kind) || typeof text !== 'string') {
       throw new Error('invalid pending coordinator notice');
     }
-    const file = `${match[1]}_${slug}_${kind}-${match[2]}.md`;
+    const suffix = `_${slug}_${kind}-${match[1]}.md`;
     for (const directory of ['log', 'log/archive']) {
       let content;
       try {
-        content = await readFile(path.join(CHAT_ROOT, directory, file), 'utf8');
+        const folder = path.join(CHAT_ROOT, directory);
+        const file = (await readdir(folder)).find((name) => /^\d{8}T\d{6}Z_/.test(name) && name.slice(16) === suffix);
+        if (!file) continue;
+        content = await readFile(path.join(folder, file), 'utf8');
       } catch (error) {
         if (error.code === 'ENOENT') continue;
         throw error;
@@ -64,10 +66,9 @@ async function restoreDeliveredNotices(state) {
         throw new Error(`board log entry does not match pending notice ${id}`);
       }
       state.notices[key] = text;
+      delete state.deliveries[key];
       break;
     }
-    // If no record was published, a fresh decision gets a fresh log timestamp.
-    delete state.deliveries[key];
   }
 }
 
@@ -252,8 +253,13 @@ async function tick(args) {
     return pendingCheckpoint;
   };
   const notify = async (key, kind, text) => {
-    if (state.notices[key] === text) return;
-    const delivery = { id: newDeliveryId(), slug, kind, text };
+    if (state.notices[key] === text) {
+      delete state.deliveries[key];
+      return;
+    }
+    const pending = state.deliveries[key];
+    const delivery = pending?.text === text && pending.kind === kind && pending.slug === slug
+      ? pending : { id: newDeliveryId(), slug, kind, text };
     state.deliveries[key] = delivery;
     await checkpoint();
     await post(delivery);
