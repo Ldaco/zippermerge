@@ -21,9 +21,12 @@ function scratchBoard(t) {
 
     const mode = process.env.TEST_COORDINATOR_MODE;
     const root = process.env.CHAT_DIR;
+    const replay = JSON.parse(process.env.TEST_COORDINATOR_REPLAY || 'null');
+    if (replay?.now !== undefined) Date.now = () => replay.now;
     let boardCalls = 0;
     globalThis.fetch = async (url) => {
       if (String(url) !== 'http://127.0.0.1:4747/api/board') throw new Error('unexpected request');
+      if (replay) return Response.json(replay.board, { headers: replay.headers });
       boardCalls++;
       if (mode === 'board-offline' || (mode === 'board-starting' && boardCalls === 1)) {
         throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
@@ -37,6 +40,19 @@ function scratchBoard(t) {
     const execFile = childProcess.execFile;
     childProcess.execFile = (command, args, opts, callback) => {
       if (command !== 'gh') return execFile(command, args, opts, callback);
+      if (replay) {
+        if (args[0] !== 'api' || args[1] !== 'graphql') throw new Error('expected GitHub GraphQL');
+        const field = (name) => args.find((arg) => arg.startsWith(name + '='))?.slice(name.length + 1);
+        const number = field('number');
+        const cursor = field('endCursor');
+        const key = field('owner') + '/' + field('name') + '#' + number + (cursor ? ':' + cursor : '');
+        appendFileSync(path.join(root, 'gh-calls'), key + '\\n');
+        const reply = replay.github?.[key];
+        if (!reply) throw new Error('unexpected GitHub request for ' + key);
+        const { status = 200, headers = '', body = {} } = reply;
+        const output = 'HTTP/2 ' + status + '\\r\\n' + headers + '\\r\\n' + JSON.stringify(body);
+        return queueMicrotask(() => callback(status >= 400 ? new Error('HTTP ' + status) : null, output, ''));
+      }
       const dependencyError = /^dependency-(404|429)$/.exec(mode);
       if (dependencyError && args.includes('number=456') && args.includes('name=dependency')) {
         const status = dependencyError[1];
@@ -96,6 +112,7 @@ function scratchBoard(t) {
       env: {
         ...process.env, CHAT_DIR: root, ZM_HUMAN: 'human', ZM_PR_REPO: 'example/repo',
         BOARD_URL: 'http://127.0.0.1:4747/api/board', TEST_COORDINATOR_MODE: mode,
+        TEST_COORDINATOR_REPLAY: '',
         ZM_COORDINATOR_DRAIN_SCRIPT: '', ZM_COORDINATOR_CPU_CAP: '', ...env,
       },
     });
@@ -107,7 +124,8 @@ function scratchBoard(t) {
     assert.equal(result.status, 0, result.stderr);
     return result;
   }
-  return { root, drainer, ok, run, posts };
+  const replay = (input) => run('', { TEST_COORDINATOR_REPLAY: JSON.stringify(input) });
+  return { root, drainer, ok, run, posts, replay };
 }
 
 test('independent coordinator runs forward changed readiness and review blockers to the board', (t) => {
@@ -203,4 +221,138 @@ test('the opted-in local queue keeps running through GitHub backoff and dashboar
   ok('', config);
   assert.equal(readFileSync(drained, 'utf8'), 'run\n'.repeat(4));
   assert.equal(readFileSync(calls, 'utf8'), 'check\n');
+});
+
+// Round-three scratch-board replays. Each child receives the board JSON and
+// GitHub response envelopes for one tick, with the same state directory on restart.
+const replayNow = Date.parse('2026-12-01T21:00:00Z');
+const reviewLink = 'https://github.com/example/repo/pull/123#pullrequestreview-42';
+function replayBoard(items = [{ number: 123, owner: 'agent', draft: false }], overrides = {}) {
+  return { meta: { stale: false }, prs: { fetchedAt: new Date(replayNow).toISOString(), items, ...overrides } };
+}
+
+function replayPullRequest({ findings = false, ...overrides } = {}) {
+  const head = '67c48ca4fb0046a15a4661b2a9d0a4ef69070e9a';
+  const connection = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
+  const pullRequest = {
+    state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head,
+    author: { login: 'agent' }, reviewDecision: null,
+    commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
+    reviewThreads: connection([]),
+    reviews: connection([{
+      id: 'review-42', url: reviewLink, state: 'COMMENTED', author: { login: 'reviewer' },
+      body: `Codex review of ${head} - Verdict: ${findings ? 'findings\n\n1. Needs a fix.' : 'approve'}`,
+      commit: { oid: head }, submittedAt: '2026-12-01T20:50:00Z',
+    }]),
+    ...overrides,
+  };
+  return { body: { data: { repository: { pullRequest } } } };
+}
+
+test('replay: an unassigned PR check-runs 404 leaves refreshed ownership usable', (t) => {
+  const { replay, posts, root } = scratchBoard(t);
+  const board = replayBoard([
+    { number: 999, owner: null }, { number: 123, owner: 'agent' },
+  ], { error: 'HTTP 404', inventoryError: null, ciError: 'HTTP 404' });
+  const result = replay({ board, github: { 'example/repo#123': replayPullRequest({ findings: true }) } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(posts().some((post) => post.includes(`@agent Review findings from reviewer on example/repo#123 ${reviewLink}`)));
+  assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), 'example/repo#123\n');
+});
+
+test('replay: inventory errors still withhold notices for retained rows', (t) => {
+  const { replay, posts, root } = scratchBoard(t);
+  for (const errors of [{ inventoryError: 'HTTP 404' }, { error: 'HTTP 404' }]) {
+    const result = replay({ board: replayBoard(undefined, errors) });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /no current pull request data/);
+  }
+  assert.deepEqual(posts(), []);
+  assert.throws(() => readFileSync(path.join(root, 'gh-calls')), { code: 'ENOENT' });
+});
+
+test('replay: PR A stays READY when PR B hits HTTP 429 and PR C is not queried', (t) => {
+  const { replay, posts, root } = scratchBoard(t);
+  const board = replayBoard([{ number: 123, owner: 'agent-a' }, { number: 124, owner: 'agent-b' }, { number: 125, owner: 'agent-c' }]);
+  const github = { 'example/repo#123': replayPullRequest(), 'example/repo#124': { status: 429, headers: 'Retry-After: 1200\r\n' } };
+  const result = replay({ board, github, now: replayNow });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(posts().join('\n'), /@agent-a READY example\/repo#123/);
+  assert.match(posts().join('\n'), /Coordinator paused after a GitHub rate limit/);
+  assert.doesNotMatch(posts().join('\n'), /@agent-[bc]/);
+  assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), 'example/repo#123\nexample/repo#124\n');
+  const state = JSON.parse(readFileSync(path.join(root, 'state', 'coordinator-tick.json'), 'utf8'));
+  assert.equal(state.rateLimitUntil, replayNow + 1200 * 1000);
+});
+
+for (const [name, deps, reason] of [
+  ['truncated JSON', '{"example/repo#123": [', /cannot read deps\.json/],
+  ['malformed entry', '{"example/repo#123": "example/dependency#456"}', /invalid or duplicate dependency entry/],
+]) {
+  test(`replay: ${name} in deps.json blocks readiness and still forwards the review link`, (t) => {
+    const { replay, posts, root } = scratchBoard(t);
+    writeFileSync(path.join(root, 'deps.json'), deps);
+    const result = replay({ board: replayBoard(), github: { 'example/repo#123': replayPullRequest({ findings: true }) } });
+    assert.equal(result.status, 0, result.stderr);
+    const notices = posts().join('\n');
+    assert.match(notices, /@agent NOT READY example\/repo#123/);
+    assert.match(notices, reason);
+    assert.ok(notices.includes(`@agent Review findings from reviewer on example/repo#123 ${reviewLink}`));
+    assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), 'example/repo#123\n');
+  });
+}
+
+test('replay: a dashboard deadline survives its restart and expires on time', (t) => {
+  const { replay, root, posts } = scratchBoard(t);
+  const deadline = replayNow + 20 * 60 * 1000;
+  const headers = { 'X-Zippermerge-Rate-Limit-Until': String(deadline) };
+  const first = replay({ board: replayBoard(undefined, { rateLimited: true }), headers, now: replayNow });
+  assert.equal(first.status, 0, first.stderr);
+  const state = JSON.parse(readFileSync(path.join(root, 'state', 'coordinator-tick.json'), 'utf8'));
+  assert.equal(state.rateLimitUntil, deadline);
+
+  const github = { 'example/repo#123': replayPullRequest() };
+  const restarted = replay({ board: replayBoard(), github, now: deadline - 1 });
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.throws(() => readFileSync(path.join(root, 'gh-calls')), { code: 'ENOENT' });
+  const expired = replay({ board: replayBoard(), github, now: deadline });
+  assert.equal(expired.status, 0, expired.stderr);
+  assert.match(posts().join('\n'), /@agent READY example\/repo#123/);
+});
+
+test('replay: malformed deadline headers do not defer an otherwise fresh inventory', (t) => {
+  const { replay, posts } = scratchBoard(t);
+  const board = replayBoard();
+  const github = { 'example/repo#123': replayPullRequest() };
+  for (const value of ['Infinity', '1e15', '9007199254740992', `${replayNow + 1000}.5`]) {
+    const result = replay({ board, github, headers: { 'X-Zippermerge-Rate-Limit-Until': value }, now: replayNow });
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /skipping during dashboard GitHub rate-limit backoff/);
+  }
+  assert.match(posts().join('\n'), /@agent READY example\/repo#123/);
+});
+
+test('replay: incomplete CI data blocks readiness and still forwards verified review findings', (t) => {
+  const { replay, posts } = scratchBoard(t);
+  const reply = replayPullRequest({ findings: true });
+  delete reply.body.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup;
+  const result = replay({ board: replayBoard(), github: { 'example/repo#123': reply } });
+  assert.equal(result.status, 0, result.stderr);
+  const notices = posts().join('\n');
+  assert.match(notices, /NOT READY .*incomplete CI data/);
+  assert.ok(notices.includes(reviewLink));
+});
+
+test('replay: a later thread page failure does not hide completed review findings', (t) => {
+  const { replay, posts } = scratchBoard(t);
+  const reviewThreads = { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'more-threads' } };
+  const github = {
+    'example/repo#123': replayPullRequest({ findings: true, reviewThreads }),
+    'example/repo#123:more-threads': { status: 503 },
+  };
+  const result = replay({ board: replayBoard(), github });
+  assert.equal(result.status, 0, result.stderr);
+  const notices = posts().join('\n');
+  assert.match(notices, /NOT READY .*HTTP 503/);
+  assert.ok(notices.includes(reviewLink));
 });

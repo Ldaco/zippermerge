@@ -27,7 +27,7 @@ Date.now = () => now;
 let limit = process.env.TEST_RATE_LIMIT_FROM;
 const calls = [];
 const checks = new Map();
-const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors'].includes(limit);
+const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors', 'ci-enrichment-404'].includes(limit);
 let inventory;
 let nudgeStderr;
 let finishNudge;
@@ -55,6 +55,7 @@ cp.execFile = (cmd, args, opts, cb) => {
     const nodes = ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
     const body = { data: { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: false } } } } };
     if (limit === 'open') return send({}, 429, '', 'gh: Too Many Requests (HTTP 429)');
+    if (limit === 'inventory-502') return send({}, 502, '', 'HTTP 502');
     if (limit === 'inflight-inventory') { inventory = () => send(body); return; }
     return send(body);
   }
@@ -83,6 +84,7 @@ cp.execFile = (cmd, args, opts, cb) => {
     }
     if (limit === 'mixed-errors' && sha === '1') return send({}, 502, '', 'HTTP 502');
     if (limit === 'mixed-errors' && sha === '2') return send({}, 403, '', 'HTTP 403');
+    if (limit === 'ci-enrichment-404' && sha === '1') return send({}, 404, '', 'HTTP 404');
     return send({ total_count: 0, check_runs: [] });
   }
   calls.push('detail:' + endpoint.split('/').at(-1));
@@ -106,10 +108,11 @@ const readBoard = async () => JSON.parse((await boardResponse('GET')).body).prs;
 let result;
 if (limit === 'inflight-ci') {
   await startup('open');
+  const availableBeforeCi = Boolean((await readBoard()).fetchedAt);
   await fire(() => checks.get('1')(403));
   await startup('merged');
   await startup('nudge');
-  result = { calls, rateLimited: (await readBoard()).rateLimited };
+  result = { calls, availableBeforeCi, rateLimited: (await readBoard()).rateLimited };
 } else if (limit === 'inflight-inventory') {
   await startup('open');
   await startup('merged');
@@ -119,6 +122,9 @@ if (limit === 'inflight-ci') {
   await startup('open');
   const { error, rateLimited } = await readBoard();
   result = { error, rateLimited };
+} else if (['ci-enrichment-404', 'inventory-502'].includes(limit)) {
+  await startup('open');
+  result = await readBoard();
 } else if (limit === 'cached') {
   const before = (await readBoard()).rateLimited;
   now += 1000;
@@ -230,8 +236,9 @@ for (const [source, expected] of [
 }
 
 test('a rate-limited CI request stops new work before the refresh settles', (t) => {
-  const { calls, rateLimited } = runScenario(t, 'inflight-ci');
+  const { calls, availableBeforeCi, rateLimited } = runScenario(t, 'inflight-ci');
   assert.deepEqual(calls, ['open', 'check-runs:1', 'check-runs:2', 'check-runs:3', 'check-runs:4']);
+  assert.equal(availableBeforeCi, true);
   assert.equal(rateLimited, true);
 });
 
@@ -243,6 +250,25 @@ test('an inventory response cannot start CI work during another poller’s backo
 
 test('the refresh preserves its first diagnostic when a later check hits the limit', (t) => {
   assert.deepEqual(runScenario(t, 'mixed-errors'), { error: 'HTTP 502', rateLimited: true });
+});
+
+test('a check-runs 404 is a CI diagnostic alongside the successfully refreshed inventory', (t) => {
+  const prs = runScenario(t, 'ci-enrichment-404');
+  assert.ok(prs.fetchedAt);
+  assert.equal(prs.inventoryError, null);
+  assert.equal(prs.ciError, 'HTTP 404');
+  assert.equal(prs.error, 'HTTP 404');
+  assert.equal(prs.items.length, 7);
+  assert.equal(prs.items.find(({ number }) => number === 1).checks.conclusion, 'unknown');
+});
+
+test('a failed inventory refresh exposes an inventory error separately from CI', (t) => {
+  const prs = runScenario(t, 'inventory-502');
+  assert.equal(prs.fetchedAt, null);
+  assert.equal(prs.inventoryError, 'HTTP 502');
+  assert.equal(prs.ciError, null);
+  assert.equal(prs.error, 'HTTP 502');
+  assert.deepEqual(prs.items, []);
 });
 
 test('a cached board response exposes the current backoff when it starts and expires', (t) => {
