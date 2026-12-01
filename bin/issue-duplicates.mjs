@@ -45,33 +45,39 @@ function locations(body) {
     if (!locationsByKey.has(key)) locationsByKey.set(key, `${file}:${symbol}`);
   };
 
+  const fingerprintFiles = new Set();
   const fingerprints = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s]+):([^:\s]+):\S+?[\t ]*-->[\t ]*\r?$/gm;
   for (const [, path, symbolList] of body.matchAll(fingerprints)) {
     const file = locationFile(path);
+    if (!file) continue;
+    fingerprintFiles.add(file);
     const symbols = symbolList.split('+');
     for (const symbol of symbols.includes('') ? [symbolList] : symbols) add(file, symbol);
   }
-  const hasFingerprint = locationsByKey.size > 0;
+  const hasFingerprint = fingerprintFiles.size > 0;
 
-  // An explicit Summary command can locate a report whose fingerprint names a symptom.
+  // A Summary command can add a symbol for a fingerprinted file.
   const sections = body.split(/^ {0,3}#{1,6}[\t ]+/m).slice(1);
   const summary = reportSection(sections, 'Summary');
   const summarySpans = codeSpans(summary);
   for (const { value } of summarySpans) {
     const command = /^(?:(?:bash|sh)[\t ]+)?([^\s]+)[\t ]+([^\s]+)/.exec(value);
-    if (command && symbolName.test(command[2])) add(locationFile(command[1]), command[2]);
-  }
-  if (hasFingerprint) return locationsByKey;
-
-  for (const { value } of codeSpans(body)) {
-    const location = /^([^:\s]+):([^:\s]+)$/.exec(value);
-    if (location && symbolName.test(location[2])) add(locationFile(location[1]), location[2]);
+    if (!command || !symbolName.test(command[2])) continue;
+    const file = locationFile(command[1]);
+    if (!hasFingerprint || fingerprintFiles.has(file)) add(file, command[2]);
   }
 
-  // Grouped reports can give each finding its own bold label and line citation.
-  const labeledLocations = /^[\t ]*(?:(?:[-+*]|\d+[.)])[\t ]+)?\*\*`?([^\s`]+)`?[\t ]+[^\r\n(]*\(`([^`\r\n]+)`([\t ]+(?:near[\t ]+)?lines?[\t ]+\d+(?:[-–—]\d+)?)?\)/gm;
-  for (const [, symbol, reference, lineNote] of body.matchAll(labeledLocations)) {
-    if (symbolName.test(symbol) && (lineNote || lineCitation.test(reference))) add(citedFile(reference), symbol);
+  if (!hasFingerprint) {
+    for (const { value } of codeSpans(body)) {
+      const location = /^([^:\s]+):([^:\s]+)$/.exec(value);
+      if (location && symbolName.test(location[2])) add(locationFile(location[1]), location[2]);
+    }
+
+    // Grouped reports can give each finding its own bold label and line citation.
+    const labeledLocations = /^[\t ]*(?:(?:[-+*]|\d+[.)])[\t ]+)?\*\*`?([^\s`]+)`?[\t ]+[^\r\n(]*\(`([^`\r\n]+)`([\t ]+(?:near[\t ]+)?lines?[\t ]+\d+(?:[-–—]\d+)?)?\)/gm;
+    for (const [, symbol, reference, lineNote] of body.matchAll(labeledLocations)) {
+      if (symbolName.test(symbol) && (lineNote || lineCitation.test(reference))) add(citedFile(reference), symbol);
+    }
   }
 
   const where = reportSection(sections, 'Where');
@@ -87,8 +93,9 @@ function locations(body) {
     const symbolThenFile = symbolName.test(before.value) && Boolean(after.file);
     const fileThenSymbol = Boolean(before.file) && symbolName.test(after.value);
     if (symbolThenFile === fileThenSymbol) continue;
-    if (symbolThenFile) add(after.file, before.value);
-    else add(before.file, after.value);
+
+    const [fileSpan, symbolSpan] = symbolThenFile ? [after, before] : [before, after];
+    if (!hasFingerprint || lineCitation.test(fileSpan.value)) add(fileSpan.file, symbolSpan.value);
   }
 
   // Infer the link across sections only when neither section names an explicit pair.
