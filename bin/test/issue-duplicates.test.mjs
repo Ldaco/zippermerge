@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repo = 'acme/widgets';
 const cli = fileURLToPath(new URL('../issue-duplicates.mjs', import.meta.url));
+const historicalIssues = JSON.parse(readFileSync(new URL('fixtures/issue-duplicates-round3.json', import.meta.url), 'utf8'));
 
 function issue(number, fingerprint, fields = {}) {
   return { number, state: 'open', body: `## Summary\n\n<!-- zm-fp: ${fingerprint} -->\n`, ...fields };
@@ -144,6 +145,73 @@ test('finds #129 and #159 through their historical issue bodies', (t) => {
   const result = run();
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '#159 possible duplicate of #129 (chat.sh:archive)');
+});
+
+test('replays original #9, #20, #127 and #136 bodies as open issues', (t) => {
+  const overlap = issue(180, 'chat.sh:warn_overlaps:middle-glob-missed');
+  const reserveCommand = issue(181, 'chat.sh:reserve:unrelated-command');
+  const { run } = fixture(t, [historicalIssues, [overlap, reserveCommand]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#20 possible duplicate of #9 (chat.sh:new)',
+    '#136 possible duplicate of #9 (chat.sh:new)',
+    '#136 possible duplicate of #20 (chat.sh:new)',
+    '#180 possible duplicate of #127 (chat.sh:warn_overlaps)',
+  ]);
+});
+
+test('pairs adjacent Where references in either order and accepts line ranges', (t) => {
+  const { run } = fixture(t, [[
+    issue(1, 'src/worker.mjs:Queue.drain:old'),
+    issue(2, 'bin/board.sh:refresh:old'),
+    issue(3, 'lib/check.mjs:notify:old'),
+    issue(4, 'lib/queue.mjs:requeue:old'),
+    issue(5, '', { body: [
+      '### Where',
+      '- `src/worker.mjs:30–40` (`Queue.drain`)',
+      '- `refresh` in `./bin/board.sh#L10-L20`',
+      '- `notify` at `lib/check.mjs` lines 12–15.',
+    ].join('\r\n') }),
+    issue(6, '', { body: '## Summary\n`requeue` drops jobs.\n\n## Where\n`lib/queue.mjs:34-45` and `lib/queue.mjs:50–55`.' }),
+  ]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#5 possible duplicate of #1 (src/worker.mjs:Queue.drain)',
+    '#5 possible duplicate of #2 (bin/board.sh:refresh)',
+    '#5 possible duplicate of #3 (lib/check.mjs:notify)',
+    '#6 possible duplicate of #4 (lib/queue.mjs:requeue)',
+  ]);
+});
+
+test('reads file commands in Summary without pairing ambiguous citations', (t) => {
+  const { run } = fixture(t, [[
+    issue(1, 'tasks/run.sh:queue:old'),
+    issue(2, 'tasks/run.sh:looseSymbol:old'),
+    issue(3, 'tasks/misc.sh:queue:old'),
+    issue(4, '', { body: [
+      '## Summary',
+      'Running `bash ./tasks/run.sh queue --dry-run` fails, like `tasks/run.sh queue`.',
+      '',
+      '## Where',
+      '`looseSymbol` is called much later from `tasks/run.sh:10-20`.',
+      '`tasks/misc.sh:40-50`.',
+    ].join('\n') }),
+    issue(5, '', { body: [
+      '## Summary',
+      '`queue` fails.',
+      '',
+      '## Where',
+      '`tasks/misc.sh:1-10` and `tasks/run.sh:10-20`.',
+      '',
+      '## Steps',
+      'Run `tasks/misc.sh queue` just to verify the setup.',
+    ].join('\n') }),
+  ]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#4 possible duplicate of #1 (tasks/run.sh:queue)');
 });
 
 test('lists all shared locations on one line and posts once per issue pair', (t) => {
