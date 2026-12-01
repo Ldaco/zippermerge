@@ -107,6 +107,38 @@ test('finds #9 and #20 by file and symbol across open-issue pages', (t) => {
   assert.deepEqual(posts(), []);
 });
 
+test('finds #103 and #109 through a shared symbol in grouped fingerprints', (t) => {
+  const { run } = fixture(t, [[
+    issue(109, 'dashboard/views/workspace.html:prline+mqqueuerow:visual-hierarchy'),
+    issue(103, 'dashboard/views/workspace.html:addcapped+mqqueuerow+mqlandedbody:disclosure-state'),
+  ]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#109 possible duplicate of #103 (dashboard/views/workspace.html:mqqueuerow)');
+});
+
+test('keeps #10 as a candidate even when #9 shares the location', (t) => {
+  const truncatedEntry = issue(10, 'chat.sh:new:head-truncation', {
+    title: 'chat.sh new: entries truncated to 25 lines with no notice, marker advances',
+  });
+  const repeatTruncation = issue(11, 'chat.sh:new:message-truncated', {
+    title: 'Long posts lose their last lines after chat.sh new',
+  });
+  const { run, posts } = fixture(t, [[repeatTruncation, markerSkips], [truncatedEntry]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#10 possible duplicate of #9 (chat.sh:new)',
+    '#11 possible duplicate of #9 (chat.sh:new)',
+    '#11 possible duplicate of #10 (chat.sh:new)',
+  ]);
+  assert.deepEqual(posts(), [
+    { number: 10, body: 'possible duplicate of #9' },
+    { number: 11, body: 'possible duplicate of #9' },
+    { number: 11, body: 'possible duplicate of #10' },
+  ]);
+});
+
 test('finds #129 and #159 through their historical issue bodies', (t) => {
   const { run } = fixture(t, [[bsdHardening, macArchive]]);
   const result = run();
@@ -114,7 +146,7 @@ test('finds #129 and #159 through their historical issue bodies', (t) => {
   assert.equal(result.stdout.trim(), '#159 possible duplicate of #129 (chat.sh:archive)');
 });
 
-test('reports each location but posts once per issue pair across repeated scans', (t) => {
+test('lists all shared locations on one line and posts once per issue pair', (t) => {
   const { run, posts } = fixture(t, [[
     issue(3, '', { body: 'See `chat.sh:excl_write` and `chat.sh:board` for details.' }),
     macArchive,
@@ -133,20 +165,21 @@ test('reports each location but posts once per issue pair across repeated scans'
     const result = run('--comment');
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
-      '#159 possible duplicate of #3 (chat.sh:excl_write)',
+      '#159 possible duplicate of #3 (chat.sh:excl_write, chat.sh:board)',
       '#159 possible duplicate of #129 (chat.sh:archive)',
-      '#159 possible duplicate of #3 (chat.sh:board)',
       '#160 possible duplicate of #3 (chat.sh:board)',
+      '#160 possible duplicate of #159 (chat.sh:board)',
     ]);
   }
   assert.deepEqual(posts(), [
     { number: 159, body: 'possible duplicate of #3' },
     { number: 159, body: 'possible duplicate of #129' },
     { number: 160, body: 'possible duplicate of #3' },
+    { number: 160, body: 'possible duplicate of #159' },
   ]);
 });
 
-test('posts one comment per newer issue and skips comments from previous scans', (t) => {
+test('posts missing pair comments and skips comments from previous scans', (t) => {
   const { run, posts } = fixture(t, [[markerSkips, suffixOrder, issue(25, 'chat.sh:new:third-report')]], {
     25: [[{ body: 'Thanks for the report.' }], [{ body: 'possible duplicate of #9' }]],
   });
@@ -155,6 +188,10 @@ test('posts one comment per newer issue and skips comments from previous scans',
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /#20 possible duplicate of #9/);
     assert.match(result.stdout, /#25 possible duplicate of #9/);
+    assert.match(result.stdout, /#25 possible duplicate of #20/);
   }
-  assert.deepEqual(posts(), [{ number: 20, body: 'possible duplicate of #9' }]);
+  assert.deepEqual(posts(), [
+    { number: 20, body: 'possible duplicate of #9' },
+    { number: 25, body: 'possible duplicate of #20' },
+  ]);
 });
