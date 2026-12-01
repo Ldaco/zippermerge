@@ -9,6 +9,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const repo = 'acme/widgets';
 const cli = fileURLToPath(new URL('../issue-duplicates.mjs', import.meta.url));
 const historicalIssues = JSON.parse(readFileSync(new URL('fixtures/issue-duplicates-round3.json', import.meta.url), 'utf8'));
+const [workspaceDisclosures, strayLogFile] = JSON.parse(
+  readFileSync(new URL('fixtures/issue-duplicates-round4.json', import.meta.url), 'utf8'),
+);
 
 function issue(number, fingerprint, fields = {}) {
   return { number, state: 'open', body: `## Summary\n\n<!-- zm-fp: ${fingerprint} -->\n`, ...fields };
@@ -159,6 +162,51 @@ test('replays original #9, #20, #127 and #136 bodies as open issues', (t) => {
     '#136 possible duplicate of #20 (chat.sh:new)',
     '#180 possible duplicate of #127 (chat.sh:warn_overlaps)',
   ]);
+});
+
+test('retains both the fingerprint and the explicit Summary command from #119', (t) => {
+  const { run } = fixture(t, [[
+    strayLogFile,
+    issue(180, 'chat.sh:new:non-log-file'),
+    issue(181, 'chat.sh:new-marker:stray-file'),
+  ]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#180 possible duplicate of #119 (chat.sh:new)',
+    '#181 possible duplicate of #119 (chat.sh:new-marker)',
+  ]);
+});
+
+test('matches source-cased Markdown to grouped lowercase fingerprints from #103', (t) => {
+  const { run } = fixture(t, [[
+    workspaceDisclosures,
+    issue(180, '', { body: '## Where\n`mqQueueRow`, `dashboard/views/workspace.html:500`.' }),
+    issue(181, '', { body: '## Where\n`mqQueueRow`, `Dashboard/views/workspace.html:500`.' }),
+  ]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#180 possible duplicate of #103 (dashboard/views/workspace.html:mqQueueRow)');
+});
+
+test('distinguishes a bare filename from a dotted symbol in Where', { skip: 'P3 requires file evidence' }, (t) => {
+  const { run } = fixture(t, [[
+    issue(1, 'worker.mjs:Queue.drain:old'),
+    issue(2, '', { body: '## Where\n`worker.mjs` (`Queue.drain`)' }),
+  ]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (worker.mjs:Queue.drain)');
+});
+
+test('treats two file citations in Where as files', { skip: 'P3 requires file evidence' }, (t) => {
+  const { run, posts } = fixture(t, [[
+    issue(1, '', { body: '## Where\n`chat.sh:55`, `CLAUDE.md`' }),
+    issue(2, '', { body: '## Where\n`chat.sh:110`, `CLAUDE.md`' }),
+  ]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(posts(), []);
 });
 
 test('pairs adjacent Where references in either order and accepts line ranges', (t) => {

@@ -1,0 +1,14 @@
+[
+  {
+    "number": 103,
+    "state": "open",
+    "title": "Expose expanded state for Workspace PR and stacked-PR disclosures",
+    "body": "## Summary\n\nPR overflow and riding rows expand and collapse visually, but triggers do not expose their controlled content or state.\n\n## Where\n\n`dashboard/views/workspace.html` lines 438–444, 1032–1042, 1066–1075 at baseline `de9e6bd`.\n\n## WCAG criterion or design practice\n\n4.1.2 Name, Role, Value.\n\n## Evidence\n\nExpand Show all 10 on a populated session with Enter. It becomes Show fewer, but aria-expanded is absent and the trigger loses focus. The stacked-PR and recent-merge toggles use the same pattern.\n\n## Proposed fix\n\nGive every trigger a stable aria-expanded value and aria-controls linked to a unique results region. Toggle the controlled region and update the state in place. Keep the trigger focused when a list changes or restore it when a focused child is removed.\n\n\n<!-- zm-fp: dashboard/views/workspace.html:addcapped+mqqueuerow+mqlandedbody:disclosure-state -->\n_Found by bug-hunt agent `dune`._\n"
+  },
+  {
+    "number": 119,
+    "state": "open",
+    "title": "chat.sh new: a stray non-log file in log/ becomes the read marker and hides every later entry",
+    "body": "## Summary\n`chat.sh new` derives the read-marker stamp with `s=${b%%_*}` and assumes every file in `log/` starts with a timestamp. A stray non-log file such as `log/README.md` or `log/notes.md` sorts above every digit stamp under `LC_ALL=C`, becomes the marker, and every later real entry has `s < last_stamp`, so new entries are skipped.\n\n## Where\n`chat.sh:294` (found by an independent review of PR #43; pre-existing, not introduced by that PR).\n\n## Proposal\nOnly consider files matching the log naming pattern (`<UTC yyyymmddTHHMMSSZ>_<slug>_<kind>*.md`) when computing the marker and when listing new entries; ignore everything else. Add a regression test with a stray `log/README.md`.\n\n\n<!-- zm-fp: chat.sh:new-marker:non-log-file -->\n_Found by bug-hunt agent `coordinator`._\n"
+  }
+]
