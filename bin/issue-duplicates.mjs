@@ -23,7 +23,10 @@ function locations(body) {
   };
 
   const fingerprints = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s]+):([^:\s]+):\S+?[\t ]*-->[\t ]*\r?$/gm;
-  for (const [, file, symbol] of body.matchAll(fingerprints)) add(file, symbol);
+  for (const [, file, symbolList] of body.matchAll(fingerprints)) {
+    const symbols = symbolList.split('+');
+    for (const symbol of symbols.includes('') ? [symbolList] : symbols) add(file, symbol);
+  }
   if (keys.size) return keys;
 
   const inlineLocations = /`([\w./-]+):([A-Za-z_$][\w$.]*)`/g;
@@ -51,27 +54,33 @@ function locations(body) {
 function scan(repo, comment) {
   const endpoint = `repos/${repo}/issues`;
   const issues = list(`${endpoint}?state=open&sort=created&direction=asc&per_page=100`);
-  const firstByLocation = new Map();
+  const issuesByLocation = new Map();
   const seen = new Set();
 
   for (const issue of issues.sort((a, b) => a.number - b.number)) {
     const { number, body, state } = issue;
     if (state !== 'open' || 'pull_request' in issue || seen.has(number)) continue;
     seen.add(number);
-    const messages = new Set();
+    const matches = new Map();
     for (const key of locations(body ?? '')) {
-      const first = firstByLocation.get(key);
-      if (first === undefined) {
-        firstByLocation.set(key, number);
-        continue;
+      const earlierIssues = issuesByLocation.get(key) ?? [];
+      for (const earlier of earlierIssues) {
+        const sharedLocations = matches.get(earlier) ?? [];
+        sharedLocations.push(key);
+        matches.set(earlier, sharedLocations);
       }
-
-      const message = `possible duplicate of #${first}`;
-      console.log(`#${number} ${message} (${key})`);
-      messages.add(message);
+      earlierIssues.push(number);
+      issuesByLocation.set(key, earlierIssues);
     }
 
-    if (!comment || messages.size === 0) continue;
+    const messages = [];
+    for (const [earlier, sharedLocations] of [...matches].sort(([a], [b]) => a - b)) {
+      const message = `possible duplicate of #${earlier}`;
+      console.log(`#${number} ${message} (${sharedLocations.join(', ')})`);
+      messages.push(message);
+    }
+
+    if (!comment || messages.length === 0) continue;
     const comments = `${endpoint}/${number}/comments`;
     const posted = new Set(list(`${comments}?per_page=100`).map(({ body }) => body?.trim()));
     for (const message of messages) {
