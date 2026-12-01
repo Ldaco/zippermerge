@@ -71,9 +71,9 @@ node bin/issue-duplicates.mjs owner/repo
 node bin/issue-duplicates.mjs owner/repo --comment
 ```
 
-The scan reads `<!-- zm-fp: path/to/file.ext:symbol:detail -->` from issue bodies. A fingerprint can list multiple symbols for the same file by joining them with `+`. Without a file-and-symbol fingerprint, the scan reads explicit locations in Markdown, including `path/to/file.ext:symbol`, commands such as `chat.sh new` in **Summary**, and adjacent symbol and file citations in **Where**. File citations can include a line or line range. The scan also reads grouped findings with symbol and file citations. If the report gives no explicit pair, a symbol at the start of **Summary** can match the sole file cited in **Where**.
+The scan reads `<!-- zm-fp: path/to/file.ext:symbol:detail -->` and explicit commands such as `chat.sh new` in **Summary**. A fingerprint can list multiple symbols for the same file by joining them with `+`. Without a file-and-symbol fingerprint, the scan also reads `path/to/file.ext:symbol`, adjacent symbol and file citations in **Where**, and grouped findings with symbol and file citations. File citations can include a line or line range. If the report gives no explicit pair, a symbol at the start of **Summary** can match the sole file cited in **Where**.
 
-The scan reports every pair of open issues that share an exact file-and-symbol location. It lists all shared locations on one line per pair. `--comment` posts `possible duplicate of #n` once on the higher-numbered issue for each pair. A reviewer decides whether to close an issue.
+The scan reports every pair of open issues that share a file and symbol. It compares file paths case-sensitively and symbols case-insensitively. It lists all shared locations on one line per pair using the newer issue's spelling. `--comment` posts `possible duplicate of #n` once on the higher-numbered issue for each pair. A reviewer decides whether to close an issue.
 
 The scan runs on demand and prints candidates for review by default. Issue #116 tracks enabling periodic runs after the owner chooses a host and cadence. For scheduled runs, run one scan at a time per repository and use `--comment` with an account that can post issue comments.
 

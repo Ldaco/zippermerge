@@ -38,9 +38,11 @@ function reportSection(sections, name) {
 }
 
 function locations(body) {
-  const keys = new Set();
+  const locationsByKey = new Map();
   const add = (file, symbol) => {
-    if (file) keys.add(`${file}:${symbol}`);
+    if (!file) return;
+    const key = `${file}:${symbol.toLowerCase()}`;
+    if (!locationsByKey.has(key)) locationsByKey.set(key, `${file}:${symbol}`);
   };
 
   const fingerprints = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s]+):([^:\s]+):\S+?[\t ]*-->[\t ]*\r?$/gm;
@@ -49,7 +51,17 @@ function locations(body) {
     const symbols = symbolList.split('+');
     for (const symbol of symbols.includes('') ? [symbolList] : symbols) add(file, symbol);
   }
-  if (keys.size) return keys;
+  const hasFingerprint = locationsByKey.size > 0;
+
+  // An explicit Summary command can locate a report whose fingerprint names a symptom.
+  const sections = body.split(/^ {0,3}#{1,6}[\t ]+/m).slice(1);
+  const summary = reportSection(sections, 'Summary');
+  const summarySpans = codeSpans(summary);
+  for (const { value } of summarySpans) {
+    const command = /^(?:(?:bash|sh)[\t ]+)?([^\s]+)[\t ]+([^\s]+)/.exec(value);
+    if (command && symbolName.test(command[2])) add(locationFile(command[1]), command[2]);
+  }
+  if (hasFingerprint) return locationsByKey;
 
   for (const { value } of codeSpans(body)) {
     const location = /^([^:\s]+):([^:\s]+)$/.exec(value);
@@ -62,14 +74,7 @@ function locations(body) {
     if (symbolName.test(symbol) && (lineNote || lineCitation.test(reference))) add(citedFile(reference), symbol);
   }
 
-  const sections = body.split(/^ {0,3}#{1,6}[\t ]+/m).slice(1);
-  const summary = reportSection(sections, 'Summary');
   const where = reportSection(sections, 'Where');
-  const summarySpans = codeSpans(summary);
-  for (const { value } of summarySpans) {
-    const command = /^(?:(?:bash|sh)[\t ]+)?([^\s]+)[\t ]+([^\s]+)/.exec(value);
-    if (command && symbolName.test(command[2])) add(locationFile(command[1]), command[2]);
-  }
 
   // Neighboring code spans in Where give an explicit pair in either order.
   const adjacentReferences = /^(?:[\t ]+|[\t ]*[,:(@–—][\t ]*|[\t ]+(?:in|at)[\t ]+)$/i;
@@ -88,14 +93,14 @@ function locations(body) {
 
   // Infer the link across sections only when neither section names an explicit pair.
   const leading = summarySpans[0];
-  if (keys.size === 0 && leading && symbolName.test(leading.value) && !summary.slice(0, leading.start).trim()) {
+  if (locationsByKey.size === 0 && leading && symbolName.test(leading.value) && !summary.slice(0, leading.start).trim()) {
     const files = new Set(whereSpans.map(({ file }) => file).filter(Boolean));
     if (files.size === 1) {
       const [file] = files;
       add(file, leading.value);
     }
   }
-  return keys;
+  return locationsByKey;
 }
 
 function scan(repo, comment) {
@@ -109,11 +114,11 @@ function scan(repo, comment) {
     if (state !== 'open' || 'pull_request' in issue || seen.has(number)) continue;
     seen.add(number);
     const matches = new Map();
-    for (const key of locations(body ?? '')) {
+    for (const [key, location] of locations(body ?? '')) {
       const earlierIssues = issuesByLocation.get(key) ?? [];
       for (const earlier of earlierIssues) {
         const sharedLocations = matches.get(earlier) ?? [];
-        sharedLocations.push(key);
+        sharedLocations.push(location);
         matches.set(earlier, sharedLocations);
       }
       earlierIssues.push(number);
