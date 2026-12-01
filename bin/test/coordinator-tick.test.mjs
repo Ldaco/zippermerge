@@ -15,7 +15,7 @@ function scratchBoard(t) {
   const mock = path.join(root, 'mock.mjs');
   writeFileSync(mock, `
     import childProcess from 'node:child_process';
-    import { appendFileSync } from 'node:fs';
+    import { appendFileSync, writeFileSync } from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
     import os from 'node:os';
     import path from 'node:path';
@@ -52,6 +52,21 @@ function scratchBoard(t) {
     childProcess.execFile = (command, args, opts, callback) => {
       if (command !== 'gh') {
         if (replay?.interruptBeforeAppend && args[1] === 'post') process.exit(72);
+        if (args[1] === 'post' && (replay?.advanceReader || replay?.lateDelivery)) {
+          const chat = (...params) => {
+            const result = childProcess.spawnSync(command, [args[0], ...params], { ...opts, encoding: 'utf8' });
+            if (result.status !== 0) throw result.error || new Error(result.stderr);
+            return result.stdout;
+          };
+          if (replay.advanceReader) {
+            chat('post', 'another-agent', 'note', 'Board entry published during the delay');
+            writeFileSync(path.join(root, 'early-read'), chat('new', 'agent'));
+          }
+          if (replay.lateDelivery) {
+            const { id, slug, kind, text } = replay.lateDelivery;
+            chat('post', slug, kind, text, '--delivery-id', id);
+          }
+        }
         if (replay?.interruptAfterAppend && args[1] === 'post') {
           return execFile(command, args, opts, (error, stdout, stderr) => {
             if (error) return callback(error, stdout, stderr);
@@ -497,6 +512,38 @@ test('an undelivered notice is visible to a reader who advances their marker dur
   assert.match(chat('new', 'agent'), /A newer board entry/);
   const restarted = replay({ ...input, noticeTime: '2026-12-01T18:02:00Z' });
   assert.equal(restarted.status, 0, restarted.stderr);
+  assert.match(chat('new', 'agent'), /@agent READY example\/repo#123/);
+  assert.match(chat('new', 'agent'), /NOTHING NEW/);
+});
+
+test('a successful delayed publication stays unread after the reader sees a newer entry', (t) => {
+  const { replay, chat, root } = scratchBoard(t);
+  const result = replay({
+    board: replayBoard(), github: { 'example/repo#123': replayPullRequest() },
+    noticeTime: '2026-12-01T18:00:00Z', advanceReader: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const early = readFileSync(path.join(root, 'early-read'), 'utf8');
+  assert.match(early, /Board entry published during the delay/);
+  assert.doesNotMatch(early, /@agent READY/);
+  assert.match(chat('new', 'agent'), /@agent READY example\/repo#123/);
+  assert.match(chat('new', 'agent'), /NOTHING NEW/);
+});
+
+test('an old publisher completing after recovery starts shares the retry delivery ID', (t) => {
+  const { replay, chat, posts, root } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+  const interrupted = replay({ ...input, noticeTime: '2026-12-01T18:00:00Z', interruptBeforeAppend: true });
+  assert.equal(interrupted.status, 72, interrupted.stderr);
+  const stateFile = path.join(root, 'state', 'coordinator-tick.json');
+  const { deliveries } = JSON.parse(readFileSync(stateFile, 'utf8'));
+  assert.deepEqual(posts(), []);
+
+  // The first publisher resumes after the retry's checkpoint, just before its append.
+  const restarted = replay({ ...input, noticeTime: '2026-12-01T18:02:00Z', lateDelivery: deliveries['123'] });
+  assert.equal(restarted.status, 0, restarted.stderr);
+  const posted = posts().filter((entry) => entry.includes('@agent READY example/repo#123'));
+  assert.equal(posted.length, 1);
   assert.match(chat('new', 'agent'), /@agent READY example\/repo#123/);
   assert.match(chat('new', 'agent'), /NOTHING NEW/);
 });
