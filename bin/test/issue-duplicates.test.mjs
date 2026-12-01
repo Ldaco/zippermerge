@@ -12,6 +12,9 @@ const historicalIssues = JSON.parse(readFileSync(new URL('fixtures/issue-duplica
 const [workspaceDisclosures, strayLogFile] = JSON.parse(
   readFileSync(new URL('fixtures/issue-duplicates-round4.json', import.meta.url), 'utf8'),
 );
+const [lockRace, promptPlaceholders] = JSON.parse(
+  readFileSync(new URL('fixtures/issue-duplicates-round5.json', import.meta.url), 'utf8'),
+);
 
 function issue(number, fingerprint, fields = {}) {
   return { number, state: 'open', body: `## Summary\n\n<!-- zm-fp: ${fingerprint} -->\n`, ...fields };
@@ -158,10 +161,55 @@ test('replays original #9, #20, #127 and #136 bodies as open issues', (t) => {
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
     '#20 possible duplicate of #9 (chat.sh:new)',
-    '#136 possible duplicate of #9 (chat.sh:new)',
+    '#136 possible duplicate of #9 (chat.sh:new, chat.sh:do_post)',
     '#136 possible duplicate of #20 (chat.sh:new)',
     '#180 possible duplicate of #127 (chat.sh:warn_overlaps)',
   ]);
+});
+
+test('does not flag #24 as a duplicate of #9 through a quoted setup command', (t) => {
+  const issue9 = historicalIssues.find(({ number }) => number === 9);
+  const { run, posts } = fixture(t, [[issue9, promptPlaceholders]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(posts(), []);
+  assert.equal(result.stdout.trim(), '');
+});
+
+test('retains both the break fingerprint and line-backed unlock location from #21', (t) => {
+  const { run, posts } = fixture(t, [[
+    lockRace,
+    issue(180, 'chat.sh:unlock:check-then-move'),
+    issue(181, 'chat.sh:break:check-then-move'),
+  ]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(posts(), [
+    { number: 180, body: 'possible duplicate of #21' },
+    { number: 181, body: 'possible duplicate of #21' },
+  ]);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#180 possible duplicate of #21 (chat.sh:unlock)',
+    '#181 possible duplicate of #21 (chat.sh:break)',
+  ]);
+});
+
+test('adds other files to a fingerprinted report through line-backed locations', (t) => {
+  const { run } = fixture(t, [[
+    issue(1, '', { body: [
+      '## Summary',
+      '`secondary.sh check` and `example.sh sample`.',
+      '## Where',
+      '`check` (`secondary.sh:13`)',
+      '`sample` (`example.sh`)',
+      '<!-- zm-fp: entry.sh:run:old -->',
+    ].join('\n') }),
+    issue(2, 'secondary.sh:check:old'),
+    issue(3, 'example.sh:sample:old'),
+  ]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (secondary.sh:check)');
 });
 
 test('retains both the fingerprint and the explicit Summary command from #119', (t) => {

@@ -1,0 +1,14 @@
+[
+  {
+    "number": 21,
+    "state": "open",
+    "title": "chat.sh break/unlock: non-atomic age check then mv can break a freshly taken lock",
+    "body": "## Summary\n`break` checks the lock's age and then moves whatever file is at `locks/<name>.md` at that moment. The check and the `mv` are not atomic, so if the stale lock is released and another session takes a fresh lock in between, `break` removes the fresh lock and alerts the wrong owner.\n\n## Where\n`chat.sh:387-395` (read `since_epoch`, compute age, then `mv \"$f\" ...`). Same pattern in `unlock` (`chat.sh:376-378`) between the owner check and the `mv`.\n\n## Steps to reproduce (interleaving, from reading the code)\n1. A holds `main-freeze`, 70 min old. B runs `break`, reads `since_epoch`, passes the 60-min check.\n2. A runs `unlock`; C runs `lock main-freeze` (fresh).\n3. B's `mv` now moves C's fresh lock to `broken/` and posts an alert naming the old `$owner`.\n\n## Expected\nOnly the lock instance that was actually stale is broken.\n\n## Actual\nA fresh lock can be broken; mutual exclusion on `main-freeze` is lost while C proceeds.\n\n## Severity\nP3 (narrow window, but the lock is the merge/release safety net)\n\n## Suggested fix\nMove the file to a private temp name first (atomic), then re-read `since_epoch`/`owner` from the moved copy; if it is not stale, move it back with `mv -n` and abort.\n\n\n<!-- zm-fp: chat.sh:break:toctou -->\n_Found by bug-hunt agent `india`._\n"
+  },
+  {
+    "number": 24,
+    "state": "open",
+    "title": "PROMPT.md says replace both SLUG placeholders but has four, plus unmentioned <this folder>",
+    "body": "## Summary\n`PROMPT.md` says \"Replace both `SLUG` placeholders first\", but the paste-in text contains four (`Your slug is: SLUG`, `chat.sh new SLUG`, `status\\SLUG.md`, `chat.sh post SLUG hello`). It also never says to replace `<this folder>`, and uses a backslash in `<this folder>/status\\SLUG.md` while the rest use `/`.\n\n## Where\n`PROMPT.md:3`, `PROMPT.md:17`\n\n## Steps to reproduce\nRead `PROMPT.md` and follow it literally: replace two `SLUG`s.\n\n## Expected\nThe instruction matches the text, so a session isn't handed a prompt with `SLUG` or `<this folder>` still in it.\n\n## Actual\nThe doc contradicts the text. A person replacing two occurrences leaves the others as the literal `SLUG`, so an agent may post or write `status/SLUG.md`. `<this folder>` is not mentioned as needing replacement either, and the prompt says to take heartbeat minutes \"from the roster\" while CLAUDE.md says the roster is `status/` (no list of minutes exists).\n\n## Severity\nP3\n\n## Suggested fix\nSay \"replace every `SLUG` and `<this folder>`\", use `/status/SLUG.md`, and say where the heartbeat minutes come from.\n\n\n<!-- zm-fp: prompt.md:slug-placeholders:doc -->\n_Found by bug-hunt agent `papa`._\n"
+  }
+]
