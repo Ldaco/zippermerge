@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const tick = fileURLToPath(new URL('../coordinator-tick.mjs', import.meta.url));
+const chatScript = fileURLToPath(new URL('../../chat.sh', import.meta.url)).replaceAll('\\', '/');
 
 function scratchBoard(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'zm-coordinator-'));
@@ -22,6 +23,11 @@ function scratchBoard(t) {
     const mode = process.env.TEST_COORDINATOR_MODE;
     const root = process.env.CHAT_DIR;
     const replay = JSON.parse(process.env.TEST_COORDINATOR_REPLAY || 'null');
+    if (replay?.noticeTime) {
+      globalThis.Date = class extends Date {
+        constructor(...args) { super(...(args.length ? args : [replay.noticeTime])); }
+      };
+    }
     if (replay?.now !== undefined) Date.now = () => replay.now;
     let boardCalls = 0;
     let headCalls = 0;
@@ -45,6 +51,7 @@ function scratchBoard(t) {
     const execFile = childProcess.execFile;
     childProcess.execFile = (command, args, opts, callback) => {
       if (command !== 'gh') {
+        if (replay?.interruptBeforeAppend && args[1] === 'post') process.exit(72);
         if (replay?.interruptAfterAppend && args[1] === 'post') {
           return execFile(command, args, opts, (error, stdout, stderr) => {
             if (error) return callback(error, stdout, stderr);
@@ -139,7 +146,16 @@ function scratchBoard(t) {
     return result;
   }
   const replay = (input) => run('', { TEST_COORDINATOR_REPLAY: JSON.stringify(input) });
-  return { root, drainer, ok, run, posts, replay };
+  function chat(...args) {
+    const result = spawnSync('bash', [chatScript, ...args], {
+      cwd: root, encoding: 'utf8', windowsHide: true,
+      env: { ...process.env, CHAT_DIR: root.replaceAll('\\', '/'), ZM_HUMAN: 'human' },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  }
+  return { root, drainer, ok, run, posts, replay, chat };
 }
 
 test('independent coordinator runs forward changed readiness and review blockers to the board', (t) => {
@@ -465,5 +481,46 @@ for (const interruptAfterAppend of [false, true]) {
     assert.equal(restarted.status, 0, restarted.stderr);
     assert.equal(posts().filter((entry) => entry.includes('@agent-a READY')).length, 1);
     assert.equal(posts().filter((entry) => entry.includes('@agent-b READY')).length, 1);
+  });
+}
+
+test('an undelivered notice is visible to a reader who advances their marker during the interruption', (t) => {
+  const { replay, chat, root, posts } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+  const interrupted = replay({ ...input, noticeTime: '2026-12-01T18:00:00Z', interruptBeforeAppend: true });
+  assert.equal(interrupted.status, 72, interrupted.stderr);
+  assert.deepEqual(posts(), []);
+  const checkpoint = JSON.parse(readFileSync(path.join(root, 'state', 'coordinator-tick.json'), 'utf8'));
+  assert.match(checkpoint.deliveries['123'].id, /^20261201T180000Z-/);
+
+  chat('post', 'another-agent', 'note', 'A newer board entry', '--delivery-id', '20261201T180100Z-1');
+  assert.match(chat('new', 'agent'), /A newer board entry/);
+  const restarted = replay({ ...input, noticeTime: '2026-12-01T18:02:00Z' });
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.match(chat('new', 'agent'), /@agent READY example\/repo#123/);
+  assert.match(chat('new', 'agent'), /NOTHING NEW/);
+});
+
+for (const [caseName, rules, base, reason] of [
+  ['an explicit PR hold', { byNumber: { 123: 'wait for the release' }, notHeld: [123] }, 'main', 'wait for the release'],
+  ['the owner rule after a retarget', { byOwnerNonMainBase: { agent: 'land the integration branch first' } }, 'release', 'land the integration branch first'],
+]) {
+  test(`landing holds block READY for ${caseName} and preserve review links`, (t) => {
+    const { replay, posts, root } = scratchBoard(t);
+    mkdirSync(path.join(root, 'state'), { recursive: true });
+    writeFileSync(path.join(root, 'state', 'pr-holds.json'), JSON.stringify(rules));
+    const reply = replayPullRequest({ baseRefName: base });
+    const { headRefOid, reviews } = reply.body.data.repository.pullRequest;
+    reviews.nodes.push({
+      id: 'shared-review', url: reviewLink, state: 'COMMENTED', body: 'Verdict: findings',
+      author: { login: 'agent' }, commit: { oid: headRefOid }, submittedAt: '2026-12-01T20:51:00Z',
+    });
+    const board = replayBoard([{ number: 123, owner: 'agent', baseRef: 'main' }]);
+    const result = replay({ board, github: { 'example/repo#123': reply } });
+    assert.equal(result.status, 0, result.stderr);
+    const notices = posts().join('\n');
+    assert.match(notices, new RegExp(`@agent NOT READY example/repo#123 .*hold: ${reason}`));
+    assert.doesNotMatch(notices, /@agent READY/);
+    assert.ok(notices.includes(reviewLink));
   });
 }

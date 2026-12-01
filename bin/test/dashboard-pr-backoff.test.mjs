@@ -28,6 +28,7 @@ let limit = process.env.TEST_RATE_LIMIT_FROM;
 const calls = [];
 const checks = new Map();
 const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors', 'ci-enrichment-404'].includes(limit);
+let secondCiPass = false;
 let inventory;
 let nudgeStderr;
 let finishNudge;
@@ -52,7 +53,8 @@ cp.execFile = (cmd, args, opts, cb) => {
   };
   if (endpoint.includes('state=open') || endpoint === 'graphql') {
     calls.push('open');
-    const nodes = ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
+    const nodes = limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
+      : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
     const body = { data: { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: false } } } } };
     if (limit === 'open') return send({}, 429, '', 'gh: Too Many Requests (HTTP 429)');
     if (limit === 'inventory-502') return send({}, 502, '', 'HTTP 502');
@@ -77,7 +79,11 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (endpoint.includes('/commits/')) {
     const [, sha, kind] = /commits\/sha(\d+)\/([^?]+)/.exec(endpoint);
     calls.push(kind + ':' + sha);
-    if (kind === 'status') return send({ state: 'pending', total_count: 0 });
+    if (kind === 'status') return send(limit === 'ci-refresh' ? { state: 'success', total_count: 1 } : { state: 'pending', total_count: 0 });
+    if (limit === 'ci-refresh' && secondCiPass) {
+      checks.set(sha, (status) => send({ total_count: 0, check_runs: [] }, status, '', 'HTTP ' + status));
+      return;
+    }
     if (limit === 'inflight-ci' && Number(sha) <= 4) {
       checks.set(sha, (status) => send({ total_count: 0, check_runs: [] }, status, '', 'HTTP ' + status));
       return;
@@ -125,6 +131,20 @@ if (limit === 'inflight-ci') {
 } else if (['ci-enrichment-404', 'inventory-502'].includes(limit)) {
   await startup('open');
   result = { prs: await readBoard(), nextInventoryIn: [5, 15].find((delay) => timeouts.has(delay * minute)) };
+} else if (limit === 'ci-refresh') {
+  const readChecks = async () => (await readBoard()).items.sort((a, b) => a.number - b.number).map(({ checks }) => checks.conclusion);
+  await startup('open');
+  const before = await readChecks();
+  secondCiPass = true;
+  now += 5 * minute;
+  await fire(timeouts.get(5 * minute));
+  const during = await readChecks();
+  await fire(() => checks.get('1')(404));
+  now += 3000;
+  const afterFailure = await readChecks();
+  await fire(() => { checks.get('2')(200); checks.get('4')(200); });
+  now += 3000;
+  result = { before, during, afterFailure, completed: await readChecks() };
 } else if (limit === 'cached') {
   const before = (await readBoard()).rateLimited;
   now += 1000;
@@ -271,6 +291,15 @@ test('a failed inventory refresh exposes an inventory error separately from CI',
   assert.equal(prs.error, 'HTTP 502');
   assert.deepEqual(prs.items, []);
   assert.equal(nextInventoryIn, 15);
+});
+
+test('CI refresh retains checks for unchanged heads and exposes results as each lookup completes', (t) => {
+  assert.deepEqual(runScenario(t, 'ci-refresh'), {
+    before: ['success', 'success', 'success'],
+    during: ['success', 'success', 'unknown'],
+    afterFailure: ['unknown', 'success', 'unknown'],
+    completed: ['unknown', 'success', 'success'],
+  });
 });
 
 test('a cached board response exposes the current backoff when it starts and expires', (t) => {
