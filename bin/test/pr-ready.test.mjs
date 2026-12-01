@@ -148,6 +148,33 @@ test('review findings survive a push and generic comments until the same reviewe
   assert.equal(ready.code, 0, ready.lines[0]);
 });
 
+test('a Codex approval comment clears only the same reviewer’s findings and must identify the current head', async (t) => {
+  const findings = review({
+    id: 'findings', body: `Codex review of ${OLD_HEAD} - Verdict: findings\n\n1. Needs a fix.`,
+    commit: { oid: OLD_HEAD }, url: 'https://github.com/acme/widgets/pull/123#pullrequestreview-123456',
+  });
+  const approval = review({
+    id: 'approval', body: `Codex review of ${HEAD} - Verdict: approve\n\nVerified the fix.`,
+    submittedAt: '2026-01-01T00:01:00Z',
+  });
+  const check = (followUp) => run(t, {
+    fixture: () => response(pullRequest({ reviews: connection([followUp, findings]) })),
+  });
+  const ready = await check(approval);
+  assert.equal(ready.code, 0, ready.lines[0]);
+  assert.match(ready.lines[0], /^READY .*realReviews=1/);
+
+  for (const followUp of [
+    { ...approval, body: `Codex review of ${OLD_HEAD} - Verdict: approve` },
+    { ...approval, commit: { oid: OLD_HEAD } },
+    { ...approval, author: { login: 'other-reviewer' } },
+  ]) {
+    const blocked = await check(followUp);
+    assert.equal(blocked.code, 1, blocked.lines[0]);
+    assert.match(blocked.lines[0], /review findings from reviewer/);
+  }
+});
+
 test('a later approval from the same reviewer clears their current-head change request', async (t) => {
   const requestChanges = review({ id: 'request', state: 'CHANGES_REQUESTED' });
   const approve = review({ id: 'approve', state: 'APPROVED', submittedAt: '2026-01-01T00:01:00Z', author: { login: 'Reviewer' } });

@@ -37,6 +37,11 @@ function scratchBoard(t) {
     const execFile = childProcess.execFile;
     childProcess.execFile = (command, args, opts, callback) => {
       if (command !== 'gh') return execFile(command, args, opts, callback);
+      const dependencyError = /^dependency-(404|429)$/.exec(mode);
+      if (dependencyError && args.includes('number=456') && args.includes('name=dependency')) {
+        const status = dependencyError[1];
+        return queueMicrotask(() => callback(new Error('HTTP ' + status), 'HTTP/2 ' + status + '\\n\\n', ''));
+      }
       if (args[0] !== 'api' || args[1] !== 'graphql' || !args.includes('number=123')) {
         throw new Error('unexpected GitHub command: ' + args.join(' '));
       }
@@ -45,14 +50,15 @@ function scratchBoard(t) {
         return queueMicrotask(() => callback(new Error('HTTP 429'), 'HTTP/2 429 Too Many Requests\\n\\n', ''));
       }
       const head = 'a'.repeat(40);
+      const hasFindings = mode === 'findings' || dependencyError;
       const pullRequest = {
         state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head,
         author: { login: 'agent' }, reviewDecision: null,
         commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
         reviewThreads: connection(mode === 'review' ? [{ isResolved: false }] : []),
         reviews: connection([{
-          id: 'review', state: mode === 'findings' ? 'COMMENTED' : 'APPROVED',
-          body: mode === 'findings' ? 'Codex review of ' + head + ' - Verdict: findings\\n\\n1. Needs a fix.' : 'Looks good',
+          id: 'review', state: hasFindings ? 'COMMENTED' : 'APPROVED',
+          body: hasFindings ? 'Codex review of ' + head + ' - Verdict: findings\\n\\n1. Needs a fix.' : 'Looks good',
           url: 'https://github.com/example/repo/pull/123#pullrequestreview-42', author: { login: 'reviewer' },
           commit: { oid: head }, submittedAt: '2026-01-01T00:00:00Z',
         }]),
@@ -157,6 +163,20 @@ test('coordinator forwards a findings-only review link and withholds READY', (t)
   ok('findings');
   assert.deepEqual(posts(), notices);
 });
+
+for (const status of [404, 429]) {
+  test(`coordinator forwards verified review links when a dependency lookup fails with HTTP ${status}`, (t) => {
+    const { root, ok, posts } = scratchBoard(t);
+    writeFileSync(path.join(root, 'deps.json'), JSON.stringify({ 'example/repo#123': ['example/dependency#456'] }));
+    ok(`dependency-${status}`);
+    const notices = posts().join('\n');
+    assert.match(notices, /@agent Review findings from reviewer .*#pullrequestreview-42/);
+    assert.match(notices, new RegExp(`@agent NOT READY example/repo#123 .*HTTP ${status}`));
+    assert.doesNotMatch(notices, /@agent READY/);
+    ok(`dependency-${status}`);
+    assert.equal(posts().join('\n'), notices);
+  });
+}
 
 test('coordinator avoids stale ownership while waiting for a fresh dashboard snapshot', (t) => {
   const { root, ok, posts } = scratchBoard(t);
