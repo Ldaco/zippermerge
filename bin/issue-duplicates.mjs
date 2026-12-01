@@ -11,13 +11,41 @@ function list(endpoint) {
   return JSON.parse(github(endpoint, '--paginate', '--slurp')).flat();
 }
 
-function location(body) {
-  const match = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s]+):([^:\s]+):\S+?[\t ]*-->[\t ]*\r?$/m.exec(body ?? '');
-  if (!match) return null;
-  const [, file, symbol] = match;
+function isLocationFile(file) {
   // Ignore topic fingerprints such as coordinator:loop:durability.
-  if (!/^(?:[\w.-]+\/)*[\w.-]+$/.test(file) || !/[./]/.test(file)) return null;
-  return `${file}:${symbol}`;
+  return /[./]/.test(file) && /^(?:[\w.-]+\/)*[\w.-]+$/.test(file);
+}
+
+function locations(body) {
+  const keys = new Set();
+  const add = (file, symbol) => {
+    if (isLocationFile(file)) keys.add(`${file}:${symbol}`);
+  };
+
+  const fingerprints = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s]+):([^:\s]+):\S+?[\t ]*-->[\t ]*\r?$/gm;
+  for (const [, file, symbol] of body.matchAll(fingerprints)) add(file, symbol);
+  if (keys.size) return keys;
+
+  const inlineLocations = /`([\w./-]+):([A-Za-z_$][\w$.]*)`/g;
+  for (const [, file, symbol] of body.matchAll(inlineLocations)) add(file, symbol);
+
+  // Grouped reports can give each finding its own bold label and line citation.
+  const labeledLocations = /^[\t ]*(?:(?:[-+*]|\d+[.)])[\t ]+)?\*\*`?([A-Za-z_$][\w$.]*)`?[\t ]+[^\r\n(]*\(`([\w./-]+)`[\t ]+(?:near[\t ]+)?line[\t ]+\d+\)/gm;
+  for (const [, symbol, file] of body.matchAll(labeledLocations)) add(file, symbol);
+
+  // Older reports can identify the symbol in Summary and cite its file in Where.
+  const sections = body.split(/^#{1,6}[\t ]+/m);
+  const summary = sections.find((section) => /^Summary[\t ]*\r?\n/.test(section));
+  const where = sections.find((section) => /^Where[\t ]*\r?\n/.test(section));
+  const symbol = /^Summary\s+`([A-Za-z_$][\w$.]*)`/.exec(summary ?? '')?.[1];
+  if (symbol && where) {
+    const files = new Set();
+    for (const [, file] of where.matchAll(/`([\w./-]+):\d+`/g)) {
+      if (isLocationFile(file)) files.add(file);
+    }
+    if (files.size === 1) add(files.values().next().value, symbol);
+  }
+  return keys;
 }
 
 function scan(repo, comment) {
@@ -30,20 +58,24 @@ function scan(repo, comment) {
     const { number, body, state } = issue;
     if (state !== 'open' || 'pull_request' in issue || seen.has(number)) continue;
     seen.add(number);
-    const key = location(body);
-    if (!key) continue;
+    const messages = new Set();
+    for (const key of locations(body ?? '')) {
+      const first = firstByLocation.get(key);
+      if (first === undefined) {
+        firstByLocation.set(key, number);
+        continue;
+      }
 
-    const first = firstByLocation.get(key);
-    if (first === undefined) {
-      firstByLocation.set(key, number);
-      continue;
+      const message = `possible duplicate of #${first}`;
+      console.log(`#${number} ${message} (${key})`);
+      messages.add(message);
     }
 
-    const message = `possible duplicate of #${first}`;
-    console.log(`#${number} ${message} (${key})`);
-    if (comment) {
-      const comments = `${endpoint}/${number}/comments`;
-      if (!list(`${comments}?per_page=100`).some(({ body }) => body?.trim() === message)) {
+    if (!comment || messages.size === 0) continue;
+    const comments = `${endpoint}/${number}/comments`;
+    const posted = new Set(list(`${comments}?per_page=100`).map(({ body }) => body?.trim()));
+    for (const message of messages) {
+      if (!posted.has(message)) {
         github(comments, '--method', 'POST', '-f', `body=${message}`);
       }
     }

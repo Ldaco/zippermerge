@@ -71,9 +71,11 @@ node bin/issue-duplicates.mjs owner/repo
 node bin/issue-duplicates.mjs owner/repo --comment
 ```
 
-The scan reads `<!-- zm-fp: path/to/file.ext:symbol:detail -->` from issue bodies and compares the file and symbol exactly. It reports each match against the lowest-numbered open issue with that location. `--comment` posts `possible duplicate of #n` on each newer issue unless that comment is already present. A reviewer decides whether to close an issue.
+The scan reads `<!-- zm-fp: path/to/file.ext:symbol:detail -->` from issue bodies. For reports without a file-and-symbol fingerprint, it also reads inline code such as `path/to/file.ext:symbol`, grouped findings that name a symbol and cite a file line, and reports that name the symbol at the start of **Summary** and cite a single file under **Where**.
 
-For periodic checks, run the command on a schedule with one run at a time per repository. The default prints candidates for review. Use `--comment` with an account that can post issue comments.
+The scan compares each file and symbol exactly and reports matches against the lowest-numbered open issue with that location. `--comment` posts `possible duplicate of #n` once per issue pair, even when the pair shares several locations. A reviewer decides whether to close an issue.
+
+The scan runs on demand and prints candidates for review by default. Issue #116 tracks enabling periodic runs after the owner chooses a host and cadence. For scheduled runs, run one scan at a time per repository and use `--comment` with an account that can post issue comments.
 
 ## Known limits
 
