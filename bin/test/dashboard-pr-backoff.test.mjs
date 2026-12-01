@@ -79,7 +79,11 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (endpoint.includes('/commits/')) {
     const [, sha, kind] = /commits\/sha(\d+)\/([^?]+)/.exec(endpoint);
     calls.push(kind + ':' + sha);
-    if (kind === 'status') return send(limit === 'ci-refresh' ? { state: 'success', total_count: 1 } : { state: 'pending', total_count: 0 });
+    if (kind === 'status') {
+      const body = limit === 'ci-refresh' ? { state: 'success', total_count: 1 } : { state: 'pending', total_count: 0 };
+      if (limit === 'ci-refresh' && secondCiPass && sha === '1') { checks.set('status-1', () => send(body)); return; }
+      return send(body);
+    }
     if (limit === 'ci-refresh' && secondCiPass) {
       checks.set(sha, (status) => send({ total_count: 0, check_runs: [] }, status, '', 'HTTP ' + status));
       return;
@@ -142,7 +146,7 @@ if (limit === 'inflight-ci') {
   await fire(() => checks.get('1')(404));
   now += 3000;
   const afterFailure = await readChecks();
-  await fire(() => { checks.get('2')(200); checks.get('4')(200); });
+  await fire(() => { checks.get('status-1')(); checks.get('2')(200); checks.get('4')(200); });
   now += 3000;
   result = { before, during, afterFailure, completed: await readChecks() };
 } else if (limit === 'cached') {

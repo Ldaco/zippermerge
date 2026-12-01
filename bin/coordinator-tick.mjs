@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CHAT_ROOT, HUMAN, PR_REPO } from './config.mjs';
 import { parsePrRateLimitDeadline, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
+import { holdFor } from './pr-holds.mjs';
 import { checkPrReadiness, loadPrDependencies, PR_REPO_PATTERN } from './pr-readiness.mjs';
 
 const run = promisify(execFile);
@@ -16,6 +17,7 @@ const chatScript = fileURLToPath(new URL('../chat.sh', import.meta.url)).replace
 const boardUrl = process.env.BOARD_URL || `http://127.0.0.1:${process.env.PORT || 4747}/api/board`;
 const stateDir = path.join(CHAT_ROOT, 'state');
 const stateFile = path.join(stateDir, 'coordinator-tick.json');
+const holdsFile = path.join(stateDir, 'pr-holds.json');
 const slugPattern = /^[a-z0-9-]+$/;
 
 async function loadState() {
@@ -62,9 +64,10 @@ async function restoreDeliveredNotices(state) {
         throw new Error(`board log entry does not match pending notice ${id}`);
       }
       state.notices[key] = text;
-      delete state.deliveries[key];
       break;
     }
+    // If no record was published, a fresh decision gets a fresh log timestamp.
+    delete state.deliveries[key];
   }
 }
 
@@ -135,6 +138,17 @@ async function rememberBackoff(state, deadline, checkpoint) {
   }
 }
 
+async function landingHoldFor(pr) {
+  let rules;
+  try {
+    rules = JSON.parse((await readFile(holdsFile, 'utf8')).replace(/^\uFEFF/, ''));
+  } catch (error) {
+    if (error.code === 'ENOENT') return '';
+    throw new Error(`cannot read pr-holds.json: ${error.message}`);
+  }
+  return holdFor(pr, rules);
+}
+
 async function pollPrs(state, notify, ciFlag, checkpoint) {
   if (!PR_REPO_PATTERN.test(PR_REPO)) {
     console.error('coordinator: ZM_PR_REPO must be a GitHub owner/repo');
@@ -184,7 +198,10 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
   const activeNotices = new Set(owned.keys());
   const verifiedReviews = new Set();
   for (const [number, owner] of owned) {
-    const { line, findings } = await checkPrReadiness(PR_REPO, number, { request, requireCi: Boolean(ciFlag), dependencies });
+    const { line, findings } = await checkPrReadiness(PR_REPO, number, {
+      request, requireCi: Boolean(ciFlag), dependencies,
+      landingHold: (baseRef) => landingHoldFor({ number, owner, baseRef }),
+    });
     const backingOff = state.rateLimitUntil > Date.now();
     // Publish each completed result before starting another PR. A rate limit
     // during later readiness checks still allows verified findings to be sent.
@@ -235,13 +252,8 @@ async function tick(args) {
     return pendingCheckpoint;
   };
   const notify = async (key, kind, text) => {
-    if (state.notices[key] === text) {
-      delete state.deliveries[key];
-      return;
-    }
-    const pending = state.deliveries[key];
-    const delivery = pending?.text === text && pending.kind === kind && pending.slug === slug
-      ? pending : { id: newDeliveryId(), slug, kind, text };
+    if (state.notices[key] === text) return;
+    const delivery = { id: newDeliveryId(), slug, kind, text };
     state.deliveries[key] = delivery;
     await checkpoint();
     await post(delivery);

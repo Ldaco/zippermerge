@@ -88,7 +88,7 @@ test('#109 Workspace groups check words, linked title and secondary metadata per
 });
 
 test('#126 check-run failure blocks readiness and has a distinct Graph label', async () => {
-  const prState = {};
+  const prState = { items: [] };
   await script(server, ['refreshPrs'], 'refreshPrs()', {
     PR_REPO: 'fixture/repo', prState, listOpenPrs: async () => [{ number: 1, sha: 'fixture' }],
     pooled: (items, n, fn) => Promise.all(items.map(fn)), fetchCheckRuns: async () => { throw Error('HTTP 503'); },

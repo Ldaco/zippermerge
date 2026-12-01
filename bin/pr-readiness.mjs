@@ -31,7 +31,7 @@ function pullRequestQuery(fields, paginated = false) {
 }
 
 const READINESS_QUERY = pullRequestQuery(`
-  state isDraft mergeStateStatus headRefOid reviewDecision author { login }
+  state isDraft mergeStateStatus headRefOid baseRefName reviewDecision author { login }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
   reviewThreads(first: 100) { ${THREADS} }
   reviews(first: 100) { ${REVIEWS} }
@@ -226,7 +226,7 @@ async function checkReadiness({ pr, head, reviews, threadPages }, requireCi) {
 
 // A null findings value means the review history could not be verified. An
 // empty array means the history was verified and there are no active findings.
-export async function checkPrReadiness(repo, number, { request, requireCi, dependencies }) {
+export async function checkPrReadiness(repo, number, { request, requireCi, dependencies, landingHold }) {
   const ref = `${repo}#${number}`;
   const blockers = dependencies.error ? [dependencies.error] : [];
   let findings = null;
@@ -240,6 +240,8 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
       const dependencyPr = await fetchPullRequest(dependencyRepo, dependencyNumber, MERGED_QUERY, null, request);
       if (dependencyPr.merged !== true) blockers.push(`waits for ${dependency} to merge`);
     }
+    const hold = await landingHold?.(evidence.pr.baseRefName);
+    if (hold) blockers.push(errorReason(hold));
     if (!blockers.length) {
       return { ready: true, line: `READY ${ref} head=${evidence.head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`, findings };
     }

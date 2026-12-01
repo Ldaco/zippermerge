@@ -843,17 +843,30 @@ async function refreshPrs() {
   try {
     const base = await listOpenPrs();
     // Publish inventory once all its pages arrive. CI is enriched separately.
-    prState.items = base.map((pr) => ({ ...pr, checks: summarizeCi(null) }));
+    const previousByNumber = new Map(prState.items.map((pr) => [pr.number, pr]));
+    prState.items = base.map((pr) => {
+      const previous = previousByNumber.get(pr.number);
+      const checks = pr.sha && previous?.sha === pr.sha ? previous.checks : summarizeCi(null);
+      return { ...pr, checks };
+    });
     prState.fetchedAt = new Date().toISOString();
     prState.at = Date.now();
     prState.inventoryError = null;
     prState.ciError = null;
     try {
-      prState.items = await pooled(prState.items, 4, async (pr) => {
-        if (!pr.sha) return pr;
-        const runs = await fetchCheckRuns(pr.sha).catch(recordCiError);
-        const status = await fetchCommitStatus(pr.sha).catch(recordCiError);
-        return { ...pr, checks: summarizeCi(runs, status ?? 'unknown') };
+      await pooled(prState.items, 4, async (pr) => {
+        if (!pr.sha) return;
+        const incomplete = (error) => {
+          pr.checks = summarizeCi(null);
+          return recordCiError(error);
+        };
+        try {
+          const runs = await fetchCheckRuns(pr.sha).catch(incomplete);
+          const status = await fetchCommitStatus(pr.sha).catch(incomplete);
+          pr.checks = summarizeCi(runs, status ?? 'unknown');
+        } catch (error) {
+          incomplete(error);
+        }
       });
     } catch (error) {
       recordCiError(error);
