@@ -21,11 +21,16 @@ function scratchBoard(t) {
 
     const mode = process.env.TEST_COORDINATOR_MODE;
     const root = process.env.CHAT_DIR;
+    let boardCalls = 0;
     globalThis.fetch = async (url) => {
       if (String(url) !== 'http://127.0.0.1:4747/api/board') throw new Error('unexpected request');
-      return Response.json({ prs: {
+      boardCalls++;
+      if (mode === 'board-offline' || (mode === 'board-starting' && boardCalls === 1)) {
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+      }
+      return Response.json({ meta: { stale: mode === 'stale-owner' }, prs: {
         fetchedAt: new Date().toISOString(), rateLimited: mode === 'board-backoff',
-        items: [{ number: 123, owner: 'agent', draft: false }],
+        items: [{ number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false }],
       } });
     };
     const connection = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
@@ -46,7 +51,9 @@ function scratchBoard(t) {
         commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
         reviewThreads: connection(mode === 'review' ? [{ isResolved: false }] : []),
         reviews: connection([{
-          id: 'review', state: 'APPROVED', body: 'Looks good', author: { login: 'reviewer' },
+          id: 'review', state: mode === 'findings' ? 'COMMENTED' : 'APPROVED',
+          body: mode === 'findings' ? 'Codex review of ' + head + ' - Verdict: findings\\n\\n1. Needs a fix.' : 'Looks good',
+          url: 'https://github.com/example/repo/pull/123#pullrequestreview-42', author: { login: 'reviewer' },
           commit: { oid: head }, submittedAt: '2026-01-01T00:00:00Z',
         }]),
       };
@@ -69,8 +76,13 @@ function scratchBoard(t) {
 
   const log = path.join(root, 'log');
   function posts() {
-    return readdirSync(log).filter((name) => name.endsWith('.md'))
-      .map((name) => readFileSync(path.join(log, name), 'utf8'));
+    try {
+      return readdirSync(log).filter((name) => name.endsWith('.md'))
+        .map((name) => readFileSync(path.join(log, name), 'utf8'));
+    } catch (error) {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    }
   }
   function run(mode = '', env = {}) {
     const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, tick, 'coordinator', '--require-ci'], {
@@ -127,5 +139,48 @@ test('coordinator respects board backoff and persists a GitHub rate-limit deadli
   ok('rate-limit');
   assert.equal(readFileSync(calls, 'utf8'), 'check\n');
   ok();
+  assert.equal(readFileSync(calls, 'utf8'), 'check\n');
+});
+
+test('coordinator retries a dashboard that has not started listening yet', (t) => {
+  const { ok, posts } = scratchBoard(t);
+  ok('board-starting');
+  assert.ok(posts().some((post) => /@agent READY example\/repo#123/.test(post)));
+});
+
+test('coordinator forwards a findings-only review link and withholds READY', (t) => {
+  const { ok, posts } = scratchBoard(t);
+  ok('findings');
+  const notices = posts();
+  assert.ok(notices.some((post) => /@agent .*NOT READY example\/repo#123/.test(post)), notices.join('\n'));
+  assert.ok(notices.some((post) => post.includes('https://github.com/example/repo/pull/123#pullrequestreview-42')));
+  ok('findings');
+  assert.deepEqual(posts(), notices);
+});
+
+test('coordinator avoids stale ownership while waiting for a fresh dashboard snapshot', (t) => {
+  const { root, ok, posts } = scratchBoard(t);
+  ok('stale-owner');
+  assert.deepEqual(posts(), []);
+  assert.throws(() => readFileSync(path.join(root, 'gh-calls')), { code: 'ENOENT' });
+  ok();
+  assert.equal(posts().length, 1);
+  assert.match(posts()[0], /@agent READY example\/repo#123/);
+});
+
+test('the opted-in local queue keeps running through GitHub backoff and dashboard failure', (t) => {
+  const { root, drainer, ok, run } = scratchBoard(t);
+  const config = { ZM_COORDINATOR_DRAIN_SCRIPT: drainer, ZM_COORDINATOR_CPU_CAP: '75' };
+  const drained = path.join(root, 'drained');
+  const calls = path.join(root, 'gh-calls');
+  ok('board-backoff', config);
+  assert.equal(readFileSync(drained, 'utf8'), 'run\n');
+  assert.throws(() => readFileSync(calls), { code: 'ENOENT' });
+  const offline = run('board-offline', config);
+  assert.equal(offline.status, 1, offline.stderr);
+  assert.equal(readFileSync(drained, 'utf8'), 'run\n'.repeat(2));
+  ok('rate-limit', config);
+  ok('', config);
+  assert.equal(readFileSync(drained, 'utf8'), 'run\n'.repeat(4));
   assert.equal(readFileSync(calls, 'utf8'), 'check\n');
 });
