@@ -267,7 +267,7 @@ test('reads both connections beyond 100 and associates a late inline comment wit
   assert.equal(code, 1);
   assert.match(lines[0], /^READY acme\/widgets#123 .*realReviews=1/);
   assert.match(lines[1], /^NOT READY acme\/widgets#124 - 1 unresolved review thread/);
-  assert.deepEqual(calls.map(({ endCursor }) => endCursor), [undefined, 'thread-100', 'review-100', undefined, 'thread-100', 'review-100']);
+  assert.deepEqual(calls.map(({ endCursor }) => endCursor), [undefined, 'review-100', 'thread-100', undefined, 'review-100', 'thread-100']);
   assert.ok(calls.every(({ method }) => method.join(' ') === 'api graphql'));
 });
 

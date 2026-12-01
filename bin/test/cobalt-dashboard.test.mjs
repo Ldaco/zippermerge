@@ -92,7 +92,7 @@ test('#126 check-run failure blocks readiness and has a distinct Graph label', a
   await script(server, ['refreshPrs'], 'refreshPrs()', {
     PR_REPO: 'fixture/repo', prState, listOpenPrs: async () => [{ number: 1, sha: 'fixture' }],
     pooled: (items, n, fn) => Promise.all(items.map(fn)), fetchCheckRuns: async () => { throw Error('HTTP 503'); },
-    fetchCommitStatus: async () => 'none', summarizeCi, schedulePrs() {}, PR_RATE_LIMIT_BACKOFF_MS: 1000,
+    fetchCommitStatus: async () => 'none', summarizeCi, schedulePrs() {}, PR_EVERY_MS: 500, PR_RATE_LIMIT_BACKOFF_MS: 1000,
   });
   const checks = prState.items[0].checks;
   assert.equal(checks.conclusion, 'unknown');

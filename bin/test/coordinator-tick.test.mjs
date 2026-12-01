@@ -223,6 +223,16 @@ test('the opted-in local queue keeps running through GitHub backoff and dashboar
   assert.equal(readFileSync(calls, 'utf8'), 'check\n');
 });
 
+test('an invalid PR repository does not stop an approved local drainer', (t) => {
+  const { root, drainer, run } = scratchBoard(t);
+  const result = run('', {
+    ZM_PR_REPO: 'invalid', ZM_COORDINATOR_DRAIN_SCRIPT: drainer, ZM_COORDINATOR_CPU_CAP: '75',
+  });
+  assert.equal(result.status, 2, result.stderr);
+  assert.equal(readFileSync(path.join(root, 'drained'), 'utf8'), 'run\n');
+  assert.throws(() => readFileSync(path.join(root, 'gh-calls')), { code: 'ENOENT' });
+});
+
 // Round-three scratch-board replays. Each child receives the board JSON and
 // GitHub response envelopes for one tick, with the same state directory on restart.
 const replayNow = Date.parse('2026-12-01T21:00:00Z');
@@ -355,4 +365,18 @@ test('replay: a later thread page failure does not hide completed review finding
   const notices = posts().join('\n');
   assert.match(notices, /NOT READY .*HTTP 503/);
   assert.ok(notices.includes(reviewLink));
+});
+
+test('replay: a thread page for a new head invalidates findings from the previous head', (t) => {
+  const { replay, posts } = scratchBoard(t);
+  const reviewThreads = { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'more-threads' } };
+  const github = {
+    'example/repo#123': replayPullRequest({ findings: true, reviewThreads }),
+    'example/repo#123:more-threads': replayPullRequest({ headRefOid: 'b'.repeat(40) }),
+  };
+  const result = replay({ board: replayBoard(), github });
+  assert.equal(result.status, 0, result.stderr);
+  const notices = posts().join('\n');
+  assert.match(notices, /NOT READY .*PR head changed/);
+  assert.ok(!notices.includes(reviewLink), notices);
 });

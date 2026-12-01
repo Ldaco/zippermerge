@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CHAT_ROOT, HUMAN, PR_REPO } from './config.mjs';
 import { PR_RATE_LIMIT_HEADER, requestPrApi } from './github-pr-pages.mjs';
-import { runPrReady } from './pr-readiness.mjs';
+import { checkPrReadiness, loadPrDependencies, PR_REPO_PATTERN } from './pr-readiness.mjs';
 
 const run = promisify(execFile);
 const chatScript = fileURLToPath(new URL('../chat.sh', import.meta.url)).replaceAll('\\', '/');
@@ -93,15 +93,28 @@ async function fetchBoard() {
   }
 }
 
+function rememberBackoff(state, deadline) {
+  if (Number.isSafeInteger(deadline) && deadline > Date.now() && deadline > state.rateLimitUntil) {
+    state.rateLimitUntil = deadline;
+  }
+}
+
 async function pollPrs(state, notify, ciFlag) {
+  if (!PR_REPO_PATTERN.test(PR_REPO)) {
+    console.error('coordinator: ZM_PR_REPO must be a GitHub owner/repo');
+    return 2;
+  }
   if (state.rateLimitUntil > Date.now()) {
     console.log('coordinator: skipping during GitHub rate-limit backoff');
     return 0;
   }
   const response = await fetchBoard();
   if (!response.ok) throw new Error(`board returned HTTP ${response.status}`);
-  const { meta, prs } = await response.json();
-  if (prs?.rateLimited || Number(response.headers.get(PR_RATE_LIMIT_HEADER)) > Date.now()) {
+  const deadlineHeader = response.headers.get(PR_RATE_LIMIT_HEADER);
+  if (/^\d+$/.test(deadlineHeader ?? '')) rememberBackoff(state, Number(deadlineHeader));
+  const dashboardBackoff = state.rateLimitUntil > Date.now();
+  const { meta, prs } = dashboardBackoff ? {} : await response.json();
+  if (dashboardBackoff || prs?.rateLimited) {
     console.log('coordinator: skipping during dashboard GitHub rate-limit backoff');
     return 0;
   }
@@ -109,51 +122,46 @@ async function pollPrs(state, notify, ciFlag) {
     console.log('coordinator: waiting for a fresh dashboard snapshot');
     return 0;
   }
-  if (!prs?.fetchedAt || prs.error || !Array.isArray(prs.items)) throw new Error('board has no current pull request data');
+  // Older boards combine inventory and CI errors. Treat that diagnostic conservatively.
+  const inventoryError = prs && Object.hasOwn(prs, 'inventoryError') ? prs.inventoryError : prs?.error;
+  if (!prs?.fetchedAt || inventoryError || !Array.isArray(prs.items)) throw new Error('board has no current pull request data');
 
   const request = async (command) => {
     if (state.rateLimitUntil > Date.now()) return { ok: false, err: 'GitHub rate-limit backoff active' };
     const result = await requestPrApi(command);
-    state.rateLimitUntil = Math.max(state.rateLimitUntil, result.rateLimitUntil);
+    rememberBackoff(state, result.rateLimitUntil);
     return result;
   };
   const owned = new Map(prs.items
     .filter((pr) => pr && !pr.draft && typeof pr.owner === 'string' && slugPattern.test(pr.owner)
       && Number.isInteger(pr.number) && pr.number > 0 && pr.number <= 2147483647)
     .map((pr) => [String(pr.number), pr.owner]));
-  const verdicts = [];
-  const findingsByPr = new Map();
-  if (owned.size) {
-    const status = await runPrReady([...(ciFlag ? [ciFlag] : []), ...owned.keys()], {
-      request, stdout: (line) => verdicts.push(line),
-      onFindings: (number, findings) => findingsByPr.set(number, findings),
-    });
-    if (status === 2) return 2;
-  }
-  const backingOff = state.rateLimitUntil > Date.now();
-  if (backingOff) {
-    await notify('backoff', 'note', 'Coordinator paused after a GitHub rate limit. It will retry after the backoff.');
-  } else {
-    delete state.notices.backoff;
-  }
+  const dependencies = loadPrDependencies();
   const activeNotices = new Set(owned.keys());
-  for (const [index, [number, owner]] of [...owned].entries()) {
-    const line = verdicts[index];
-    const findings = findingsByPr.get(number);
-    // A dependency lookup can trigger backoff after the review data has been verified.
-    if (!backingOff || (findings && line.startsWith('NOT READY '))) {
+  const verifiedReviews = new Set();
+  for (const [number, owner] of owned) {
+    const { line, findings } = await checkPrReadiness(PR_REPO, number, { request, requireCi: Boolean(ciFlag), dependencies });
+    const backingOff = state.rateLimitUntil > Date.now();
+    // Publish each completed result before starting another PR. A rate limit
+    // during later readiness checks still allows verified findings to be sent.
+    if (!backingOff || findings !== null) {
       await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`);
     }
+    if (findings !== null) verifiedReviews.add(number);
     for (const { id, login, url } of findings ?? []) {
       const key = `${number}:${id}`;
       activeNotices.add(key);
       await notify(key, 'note', `@${owner} Review findings from ${login} on ${PR_REPO}#${number} ${url}`);
     }
+    if (backingOff) {
+      await notify('backoff', 'note', 'Coordinator paused after a GitHub rate limit. It will retry after the backoff.');
+      return 0;
+    }
   }
-  if (backingOff) return 0;
+  delete state.notices.backoff;
   for (const key of Object.keys(state.notices)) {
     const number = key.split(':', 1)[0];
-    if (key === 'queue' || activeNotices.has(key) || (owned.has(number) && !findingsByPr.has(number))) continue;
+    if (key === 'queue' || activeNotices.has(key) || (owned.has(number) && !verifiedReviews.has(number))) continue;
     delete state.notices[key];
   }
   return 0;

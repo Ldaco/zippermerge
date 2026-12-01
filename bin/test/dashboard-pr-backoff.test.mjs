@@ -124,7 +124,7 @@ if (limit === 'inflight-ci') {
   result = { error, rateLimited };
 } else if (['ci-enrichment-404', 'inventory-502'].includes(limit)) {
   await startup('open');
-  result = await readBoard();
+  result = { prs: await readBoard(), nextInventoryIn: [5, 15].find((delay) => timeouts.has(delay * minute)) };
 } else if (limit === 'cached') {
   const before = (await readBoard()).rateLimited;
   now += 1000;
@@ -253,22 +253,24 @@ test('the refresh preserves its first diagnostic when a later check hits the lim
 });
 
 test('a check-runs 404 is a CI diagnostic alongside the successfully refreshed inventory', (t) => {
-  const prs = runScenario(t, 'ci-enrichment-404');
+  const { prs, nextInventoryIn } = runScenario(t, 'ci-enrichment-404');
   assert.ok(prs.fetchedAt);
   assert.equal(prs.inventoryError, null);
   assert.equal(prs.ciError, 'HTTP 404');
   assert.equal(prs.error, 'HTTP 404');
   assert.equal(prs.items.length, 7);
   assert.equal(prs.items.find(({ number }) => number === 1).checks.conclusion, 'unknown');
+  assert.equal(nextInventoryIn, 5);
 });
 
 test('a failed inventory refresh exposes an inventory error separately from CI', (t) => {
-  const prs = runScenario(t, 'inventory-502');
+  const { prs, nextInventoryIn } = runScenario(t, 'inventory-502');
   assert.equal(prs.fetchedAt, null);
   assert.equal(prs.inventoryError, 'HTTP 502');
   assert.equal(prs.ciError, null);
   assert.equal(prs.error, 'HTTP 502');
   assert.deepEqual(prs.items, []);
+  assert.equal(nextInventoryIn, 15);
 });
 
 test('a cached board response exposes the current backoff when it starts and expires', (t) => {

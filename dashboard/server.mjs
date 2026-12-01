@@ -771,7 +771,7 @@ async function refreshWorktrees(prevData) {
 
 // ---- open PRs (GraphQL inventory, REST CI, background refresh with backoff) ----
 const PR_EVERY_MS = 5 * MIN;
-const prState = { fetchedAt: null, at: 0, error: null, items: [], inflight: false };
+const prState = { fetchedAt: null, at: 0, inventoryError: null, ciError: null, items: [], inflight: false };
 let githubRateLimitUntil = 0;
 
 function githubPollingPaused() {
@@ -836,28 +836,34 @@ async function fetchCommitStatus(sha) {
 async function refreshPrs() {
   if (!PR_REPO || prState.inflight) return;
   prState.inflight = true;
-  let errMsg = null;
-  const incomplete = (err) => {
-    errMsg ||= String((err && err.message) || err);
+  const recordCiError = (error) => {
+    prState.ciError ??= String(error?.message || error);
     return null;
   };
   try {
     const base = await listOpenPrs();
-    const items = await pooled(base, 4, async (pr) => {
-      if (!pr.sha) return { ...pr, checks: summarizeCi(null) };
-      const runs = await fetchCheckRuns(pr.sha).catch(incomplete);
-      const status = await fetchCommitStatus(pr.sha).catch(incomplete);
-      return { ...pr, checks: summarizeCi(runs, status ?? 'unknown') };
-    });
-    prState.items = items.filter(Boolean);
+    // Publish inventory once all its pages arrive. CI is enriched separately.
+    prState.items = base.map((pr) => ({ ...pr, checks: summarizeCi(null) }));
     prState.fetchedAt = new Date().toISOString();
     prState.at = Date.now();
-  } catch (e) {
-    incomplete(e);
+    prState.inventoryError = null;
+    prState.ciError = null;
+    try {
+      prState.items = await pooled(prState.items, 4, async (pr) => {
+        if (!pr.sha) return pr;
+        const runs = await fetchCheckRuns(pr.sha).catch(recordCiError);
+        const status = await fetchCommitStatus(pr.sha).catch(recordCiError);
+        return { ...pr, checks: summarizeCi(runs, status ?? 'unknown') };
+      });
+    } catch (error) {
+      recordCiError(error);
+    }
+  } catch (error) {
+    prState.inventoryError = String(error?.message || error);
+  } finally {
+    prState.inflight = false;
+    schedulePrs(prState.inventoryError ? PR_RATE_LIMIT_BACKOFF_MS : PR_EVERY_MS);
   }
-  prState.error = errMsg;
-  prState.inflight = false;
-  schedulePrs(errMsg ? PR_RATE_LIMIT_BACKOFF_MS : PR_EVERY_MS);
 }
 
 function schedulePrs(delay) {
@@ -886,7 +892,9 @@ function buildPrs(sessions, wtItems, nowMs) {
   return {
     fetchedAt: prState.fetchedAt,
     ageSec: prState.fetchedAt ? Math.max(0, Math.round((nowMs - prState.at) / 1000)) : null,
-    error: prState.error,
+    error: prState.inventoryError ?? prState.ciError,
+    inventoryError: prState.inventoryError,
+    ciError: prState.ciError,
     rateLimited: githubPollingPaused(),
     items: prState.items.map((p) => ({ ...p, owner: prOwner(p, wtItems, sessions) })),
   };

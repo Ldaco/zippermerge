@@ -3,7 +3,7 @@ import path from 'node:path';
 import { CHAT_ROOT, PR_REPO } from './config.mjs';
 import { connectionPages, queryRepository } from './github-pr-pages.mjs';
 
-const REPO_NAME = /^[a-z0-9_-]+\/[a-z0-9_.-]+$/i;
+export const PR_REPO_PATTERN = /^[a-z0-9_-]+\/[a-z0-9_.-]+$/i;
 const USAGE = 'Usage: node bin/pr-ready.mjs [--require-ci] [owner/repo] <pr> [<pr>...]';
 const REVIEW_DECISIONS = new Set([null, 'APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED']);
 
@@ -40,6 +40,8 @@ const THREADS_QUERY = pullRequestQuery(`headRefOid reviewThreads(first: 100, aft
 const REVIEWS_QUERY = pullRequestQuery(`headRefOid reviews(first: 100, after: $endCursor) { ${REVIEWS} }`, true);
 const MERGED_QUERY = pullRequestQuery('merged');
 
+class PrHeadChangedError extends Error {}
+
 function isPrNumber(value) {
   return /^[1-9][0-9]*$/.test(value) && Number(value) <= 2147483647;
 }
@@ -47,7 +49,7 @@ function isPrNumber(value) {
 function isPrRef(value) {
   if (typeof value !== 'string') return false;
   const [repo, number, extra] = value.split('#');
-  return REPO_NAME.test(repo) && isPrNumber(number) && extra === undefined;
+  return PR_REPO_PATTERN.test(repo) && isPrNumber(number) && extra === undefined;
 }
 
 function readDependencies(chatRoot) {
@@ -72,6 +74,18 @@ function readDependencies(chatRoot) {
   return dependencies;
 }
 
+function errorReason(error) {
+  return String(error?.message ?? error ?? '').replace(/\s+/g, ' ').trim() || 'GitHub check failed';
+}
+
+export function loadPrDependencies(chatRoot = CHAT_ROOT) {
+  try {
+    return { byPr: readDependencies(chatRoot), error: null };
+  } catch (error) {
+    return { byPr: new Map(), error: errorReason(error) };
+  }
+}
+
 async function fetchPullRequest(repo, number, query, cursor, request) {
   const data = await queryRepository(repo, query, cursor, ['-F', `number=${number}`], request);
   if (!data.pullRequest) throw new Error(`GitHub returned no pull request for ${repo}#${number}`);
@@ -85,12 +99,13 @@ function reviewHeadline(body) {
   return { verdict, reviewedHead };
 }
 
-async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
+async function summarizeReviews(reviewPages, head, prAuthor) {
   const decisions = new Map();
   const changesRequestedBy = new Set();
   const findingsById = new Map();
   const findingsClearedAt = new Map();
-  let realReviews = 0;
+  const inlineCandidates = new Set();
+  let bodyReviews = 0;
   for await (const reviews of reviewPages) {
     for (const review of reviews) {
       const { state } = review;
@@ -126,8 +141,9 @@ async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
         continue;
       }
       const eligibleBody = body && (!clearanceComment || matchesHeadline);
-      if (currentHead && state !== 'CHANGES_REQUESTED' && verdict !== 'findings' && (eligibleBody || inlineReviews.has(review.id))) {
-        realReviews++;
+      if (currentHead && state !== 'CHANGES_REQUESTED' && verdict !== 'findings') {
+        if (eligibleBody) bodyReviews++;
+        else inlineCandidates.add(review.id);
       }
       // A push or a comment doesn't supersede a reviewer's change request.
       if (state === 'COMMENTED') continue;
@@ -143,48 +159,53 @@ async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
   }
   const findings = [...findingsById.values()]
     .filter(({ reviewer, submittedAt }) => submittedAt >= (findingsClearedAt.get(reviewer) ?? -Infinity));
-  return { realReviews, changesRequestedBy: [...changesRequestedBy], findings };
+  return { bodyReviews, inlineCandidates, changesRequestedBy: [...changesRequestedBy], findings };
 }
 
-async function checkReadiness(repo, number, { request, requireCi }) {
+async function readReviewEvidence(repo, number, request) {
   const fetchPage = (query, cursor) => fetchPullRequest(repo, number, query, cursor, request);
   const pr = await fetchPage(READINESS_QUERY);
   const author = pr.author?.login;
   if (!author) throw new Error('GitHub returned no PR author to verify independent review');
-  if (!REVIEW_DECISIONS.has(pr.reviewDecision)) throw new Error('GitHub returned incomplete review decision data');
   const head = pr.headRefOid;
-  const commit = pr.commits?.nodes?.[0]?.commit;
-  if (!head || commit?.oid !== head) throw new Error('GitHub returned no matching head commit for CI');
-  const rollup = commit.statusCheckRollup;
-  if (rollup !== null && typeof rollup?.state !== 'string') {
-    throw new Error('GitHub returned incomplete CI data');
-  }
-  const ci = rollup?.state ?? 'none';
+  if (!head) throw new Error('GitHub returned no head commit to verify reviews');
 
   function pages(field, query) {
     return connectionPages(pr[field], async (cursor) => {
       const page = await fetchPage(query, cursor);
-      if (page.headRefOid !== head) throw new Error('PR head changed while reading GitHub data; rerun the check');
+      if (page.headRefOid !== head) throw new PrHeadChangedError('PR head changed while reading GitHub data; rerun the check');
       return page[field];
     });
   }
+
+  const reviews = await summarizeReviews(pages('reviews', REVIEWS_QUERY), head, author.toLowerCase());
+  return { pr, head, reviews, threadPages: pages('reviewThreads', THREADS_QUERY) };
+}
+
+async function checkReadiness({ pr, head, reviews, threadPages }, requireCi) {
+  if (!REVIEW_DECISIONS.has(pr.reviewDecision)) throw new Error('GitHub returned incomplete review decision data');
+  const commit = pr.commits?.nodes?.[0]?.commit;
+  if (commit?.oid !== head) throw new Error('GitHub returned no matching head commit for CI');
+  const rollup = commit.statusCheckRollup;
+  if (rollup !== null && typeof rollup?.state !== 'string') throw new Error('GitHub returned incomplete CI data');
+  const ci = rollup?.state ?? 'none';
+  const { bodyReviews, inlineCandidates, changesRequestedBy, findings } = reviews;
 
   // Each thread starts with its top-level comment. Associate that comment with
   // its review ID so a separate review created for a reply gets no credit.
   let unresolved = 0;
   const inlineReviews = new Set();
-  for await (const threads of pages('reviewThreads', THREADS_QUERY)) {
+  for await (const threads of threadPages) {
     for (const thread of threads) {
       if (typeof thread.isResolved !== 'boolean') throw new Error('GitHub returned incomplete review thread data');
       if (!thread.isResolved) unresolved++;
       const root = thread.comments?.nodes?.[0];
-      if (root?.replyTo === null && root.pullRequestReview?.id) inlineReviews.add(root.pullRequestReview.id);
+      const reviewId = root?.pullRequestReview?.id;
+      if (root?.replyTo === null && reviewId && inlineCandidates.has(reviewId)) inlineReviews.add(reviewId);
     }
   }
 
-  const { realReviews, changesRequestedBy, findings } = await summarizeReviews(
-    pages('reviews', REVIEWS_QUERY), head, author.toLowerCase(), inlineReviews,
-  );
+  const realReviews = bodyReviews + inlineReviews.size;
 
   const reasons = [];
   if (findings.length) reasons.push(`review findings from ${[...new Set(findings.map(({ login }) => login))].join(', ')}`);
@@ -197,11 +218,37 @@ async function checkReadiness(repo, number, { request, requireCi }) {
   if (pr.mergeStateStatus !== 'CLEAN') reasons.push(`merge state ${pr.mergeStateStatus ?? 'unknown'}`);
   if (requireCi && rollup === null) reasons.push('CI has not reported any checks (--require-ci)');
   if (rollup !== null && ci !== 'SUCCESS') reasons.push(`CI ${ci}`);
-  return { head, ci, realReviews, reasons, findings };
+  return { ci, realReviews, reasons };
+}
+
+// A null findings value means the review history could not be verified. An
+// empty array means the history was verified and there are no active findings.
+export async function checkPrReadiness(repo, number, { request, requireCi, dependencies }) {
+  const ref = `${repo}#${number}`;
+  const blockers = dependencies.error ? [dependencies.error] : [];
+  let findings = null;
+  try {
+    const evidence = await readReviewEvidence(repo, number, request);
+    findings = evidence.reviews.findings;
+    const { ci, realReviews, reasons } = await checkReadiness(evidence, requireCi);
+    blockers.push(...reasons);
+    for (const dependency of dependencies.byPr.get(ref.toLowerCase()) ?? []) {
+      const [dependencyRepo, dependencyNumber] = dependency.split('#');
+      const dependencyPr = await fetchPullRequest(dependencyRepo, dependencyNumber, MERGED_QUERY, null, request);
+      if (dependencyPr.merged !== true) blockers.push(`waits for ${dependency} to merge`);
+    }
+    if (!blockers.length) {
+      return { ready: true, line: `READY ${ref} head=${evidence.head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`, findings };
+    }
+  } catch (error) {
+    if (error instanceof PrHeadChangedError) findings = null;
+    blockers.push(errorReason(error));
+  }
+  return { ready: false, line: `NOT READY ${ref} - ${blockers.join('; ')}`, findings };
 }
 
 export async function runPrReady(args, {
-  repo = PR_REPO, chatRoot = CHAT_ROOT, request, stdout = console.log, stderr = console.error, onFindings,
+  repo = PR_REPO, chatRoot = CHAT_ROOT, request, stdout = console.log, stderr = console.error,
 } = {}) {
   const requireCi = args[0] === '--require-ci';
   const positional = requireCi ? args.slice(1) : args;
@@ -209,43 +256,19 @@ export async function runPrReady(args, {
   const explicitRepo = first?.includes('/');
   const target = explicitRepo ? first : repo;
   const numbers = explicitRepo ? rest : positional;
-  if (!REPO_NAME.test(target) || !numbers.length || !numbers.every(isPrNumber)) {
+  if (!PR_REPO_PATTERN.test(target) || !numbers.length || !numbers.every(isPrNumber)) {
     stderr(`${USAGE}\nUse ZM_PR_REPO to supply the default repository.`);
     return 2;
   }
 
-  let dependencies;
-  let configError;
-  try {
-    dependencies = readDependencies(chatRoot);
-  } catch (error) {
-    configError = error;
-  }
-
+  const dependencies = loadPrDependencies(chatRoot);
   let exitCode = 0;
   for (const number of numbers) {
-    const ref = `${target}#${number}`;
-    try {
-      if (configError) throw configError;
-      const required = dependencies.get(ref.toLowerCase()) ?? [];
-      const { head, ci, realReviews, reasons, findings } = await checkReadiness(target, number, { request, requireCi });
-      onFindings?.(number, findings);
-      for (const dependency of required) {
-        const [dependencyRepo, dependencyNumber] = dependency.split('#');
-        const dependencyPr = await fetchPullRequest(dependencyRepo, dependencyNumber, MERGED_QUERY, null, request);
-        if (dependencyPr.merged !== true) reasons.push(`waits for ${dependency} to merge`);
-      }
-      if (reasons.length) {
-        stdout(`NOT READY ${ref} - ${reasons.join('; ')}`);
-        exitCode = 1;
-      } else {
-        stdout(`READY ${ref} head=${head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`);
-      }
-    } catch (error) {
-      const reason = error.message.replace(/\s+/g, ' ').trim();
-      stdout(`NOT READY ${ref} - ${reason || 'GitHub check failed'}`);
-      exitCode = 1;
-    }
+    const verdict = dependencies.error
+      ? { ready: false, line: `NOT READY ${target}#${number} - ${dependencies.error}` }
+      : await checkPrReadiness(target, number, { request, requireCi, dependencies });
+    stdout(verdict.line);
+    if (!verdict.ready) exitCode = 1;
   }
   return exitCode;
 }
