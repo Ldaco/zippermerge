@@ -11,42 +11,89 @@ function list(endpoint) {
   return JSON.parse(github(endpoint, '--paginate', '--slurp')).flat();
 }
 
-function isLocationFile(file) {
+const symbolName = /^[A-Za-z_$][\w$.-]*$/;
+const lineCitation = /(?::|#L)[\t ]*\d+(?:[\t ]*[-–—][\t ]*L?\d+)?$/;
+
+function locationFile(file) {
   // Ignore topic fingerprints such as coordinator:loop:durability.
-  return /[./]/.test(file) && /^(?:[\w.-]+\/)*[\w.-]+$/.test(file);
+  if (!/[./]/.test(file) || !/^(?:[\w.-]+\/)*[\w.-]+$/.test(file)) return null;
+  return file.replace(/^(?:\.\/)+/, '');
+}
+
+function citedFile(reference) {
+  return locationFile(reference.replace(lineCitation, ''));
+}
+
+function codeSpans(markdown) {
+  return Array.from(markdown.matchAll(/(?<!`)(`+)([^`\r\n]+)\1(?!`)/g), (match) => ({
+    value: match[2].trim(),
+    start: match.index,
+    end: match.index + match[0].length,
+  }));
+}
+
+function reportSection(sections, name) {
+  const heading = new RegExp(`^${name}(?:[\\t ]+#+)?[\\t ]*\\r?\\n`, 'i');
+  return sections.find((section) => heading.test(section))?.replace(heading, '') ?? '';
 }
 
 function locations(body) {
   const keys = new Set();
   const add = (file, symbol) => {
-    if (isLocationFile(file)) keys.add(`${file}:${symbol}`);
+    if (file) keys.add(`${file}:${symbol}`);
   };
 
   const fingerprints = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s]+):([^:\s]+):\S+?[\t ]*-->[\t ]*\r?$/gm;
-  for (const [, file, symbolList] of body.matchAll(fingerprints)) {
+  for (const [, path, symbolList] of body.matchAll(fingerprints)) {
+    const file = locationFile(path);
     const symbols = symbolList.split('+');
     for (const symbol of symbols.includes('') ? [symbolList] : symbols) add(file, symbol);
   }
   if (keys.size) return keys;
 
-  const inlineLocations = /`([\w./-]+):([A-Za-z_$][\w$.]*)`/g;
-  for (const [, file, symbol] of body.matchAll(inlineLocations)) add(file, symbol);
+  for (const { value } of codeSpans(body)) {
+    const location = /^([^:\s]+):([^:\s]+)$/.exec(value);
+    if (location && symbolName.test(location[2])) add(locationFile(location[1]), location[2]);
+  }
 
   // Grouped reports can give each finding its own bold label and line citation.
-  const labeledLocations = /^[\t ]*(?:(?:[-+*]|\d+[.)])[\t ]+)?\*\*`?([A-Za-z_$][\w$.]*)`?[\t ]+[^\r\n(]*\(`([\w./-]+)`[\t ]+(?:near[\t ]+)?line[\t ]+\d+\)/gm;
-  for (const [, symbol, file] of body.matchAll(labeledLocations)) add(file, symbol);
+  const labeledLocations = /^[\t ]*(?:(?:[-+*]|\d+[.)])[\t ]+)?\*\*`?([^\s`]+)`?[\t ]+[^\r\n(]*\(`([^`\r\n]+)`([\t ]+(?:near[\t ]+)?lines?[\t ]+\d+(?:[-–—]\d+)?)?\)/gm;
+  for (const [, symbol, reference, lineNote] of body.matchAll(labeledLocations)) {
+    if (symbolName.test(symbol) && (lineNote || lineCitation.test(reference))) add(citedFile(reference), symbol);
+  }
 
-  // Older reports can identify the symbol in Summary and cite its file in Where.
-  const sections = body.split(/^#{1,6}[\t ]+/m);
-  const summary = sections.find((section) => /^Summary[\t ]*\r?\n/.test(section));
-  const where = sections.find((section) => /^Where[\t ]*\r?\n/.test(section));
-  const symbol = /^Summary\s+`([A-Za-z_$][\w$.]*)`/.exec(summary ?? '')?.[1];
-  if (symbol && where) {
-    const files = new Set();
-    for (const [, file] of where.matchAll(/`([\w./-]+):\d+`/g)) {
-      if (isLocationFile(file)) files.add(file);
+  const sections = body.split(/^ {0,3}#{1,6}[\t ]+/m).slice(1);
+  const summary = reportSection(sections, 'Summary');
+  const where = reportSection(sections, 'Where');
+  const summarySpans = codeSpans(summary);
+  for (const { value } of summarySpans) {
+    const command = /^(?:(?:bash|sh)[\t ]+)?([^\s]+)[\t ]+([^\s]+)/.exec(value);
+    if (command && symbolName.test(command[2])) add(locationFile(command[1]), command[2]);
+  }
+
+  // Neighboring code spans in Where give an explicit pair in either order.
+  const adjacentReferences = /^(?:[\t ]+|[\t ]*[,:(@–—][\t ]*|[\t ]+(?:in|at)[\t ]+)$/i;
+  const whereSpans = codeSpans(where).map((span) => ({ ...span, file: citedFile(span.value) }));
+  for (let i = 1; i < whereSpans.length; i += 1) {
+    const before = whereSpans[i - 1];
+    const after = whereSpans[i];
+    if (!adjacentReferences.test(where.slice(before.end, after.start))) continue;
+
+    const symbolThenFile = symbolName.test(before.value) && Boolean(after.file);
+    const fileThenSymbol = Boolean(before.file) && symbolName.test(after.value);
+    if (symbolThenFile === fileThenSymbol) continue;
+    if (symbolThenFile) add(after.file, before.value);
+    else add(before.file, after.value);
+  }
+
+  // Infer the link across sections only when neither section names an explicit pair.
+  const leading = summarySpans[0];
+  if (keys.size === 0 && leading && symbolName.test(leading.value) && !summary.slice(0, leading.start).trim()) {
+    const files = new Set(whereSpans.map(({ file }) => file).filter(Boolean));
+    if (files.size === 1) {
+      const [file] = files;
+      add(file, leading.value);
     }
-    if (files.size === 1) add(files.values().next().value, symbol);
   }
   return keys;
 }

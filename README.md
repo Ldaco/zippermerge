@@ -71,7 +71,7 @@ node bin/issue-duplicates.mjs owner/repo
 node bin/issue-duplicates.mjs owner/repo --comment
 ```
 
-The scan reads `<!-- zm-fp: path/to/file.ext:symbol:detail -->` from issue bodies. A fingerprint can list multiple symbols for the same file by joining them with `+`. For reports without a file-and-symbol fingerprint, the scan also reads inline code such as `path/to/file.ext:symbol`, grouped findings that name a symbol and cite a file line, and reports that name the symbol at the start of **Summary** and cite a single file under **Where**.
+The scan reads `<!-- zm-fp: path/to/file.ext:symbol:detail -->` from issue bodies. A fingerprint can list multiple symbols for the same file by joining them with `+`. Without a file-and-symbol fingerprint, the scan reads explicit locations in Markdown, including `path/to/file.ext:symbol`, commands such as `chat.sh new` in **Summary**, and adjacent symbol and file citations in **Where**. File citations can include a line or line range. The scan also reads grouped findings with symbol and file citations. If the report gives no explicit pair, a symbol at the start of **Summary** can match the sole file cited in **Where**.
 
 The scan reports every pair of open issues that share an exact file-and-symbol location. It lists all shared locations on one line per pair. `--comment` posts `possible duplicate of #n` once on the higher-numbered issue for each pair. A reviewer decides whether to close an issue.
 
