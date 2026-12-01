@@ -401,12 +401,36 @@ ensure_dirs() {
   mkdir -p "$D/status" "$D/log/archive" "$D/claims" "$D/locks/released" "$D/locks/broken" "$D/.lastread" "$D/reservations/released"
 }
 
-do_post() { # slug kind body [re-logfile]
-  local slug=$1 kind=$2 body=$3 re=${4:-} s f n=0 extra=""
+publish_delivery() (
+  local file=$1 record=$2 archived="$D/log/archive/${1##*/}" tmp
+  tmp=$(mktemp "$D/log/.post.XXXXXX") || die "could not prepare log entry"
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '%s\n' "$record" > "$tmp" || die "could not write prepared log entry"
+  # Link the completed record into the log without overwriting a previous delivery.
+  if [ ! -e "$file" ] && [ ! -e "$archived" ] && ln -- "$tmp" "$file" 2>/dev/null; then return; fi
+  cmp -s -- "$tmp" "$file" || cmp -s -- "$tmp" "$archived" || die "could not publish log delivery ${file##*/}"
+)
+
+do_post() { # slug kind body [re-logfile] [delivery-id]
+  local slug=$1 kind=$2 body=$3 re=${4:-} delivery=${5:-} s f n=0 extra="" at
   valid_slug "$slug"
   if [ -n "$re" ]; then extra="
 re: $re"; fi
   in_list "$kind" $KINDS || die "kind must be one of: $KINDS"
+  if [ -n "$delivery" ]; then
+    [[ "$delivery" =~ ^([0-9]{8}T[0-9]{6}Z)-([0-9]{1,39})$ ]] || die "invalid log delivery ID"
+    s=${BASH_REMATCH[1]}
+    f="$D/log/${s}_${slug}_${kind}-${BASH_REMATCH[2]}.md"
+    valid_log_name "${f##*/}" || die "invalid log delivery name"
+    at="${s:0:4}-${s:4:2}-${s:6:2}T${s:9:2}:${s:11:2}:${s:13:2}Z"
+    publish_delivery "$f" "from: $slug
+kind: $kind
+at: $at${extra}
+
+$body"
+    echo "POSTED log/${f##*/}"
+    return
+  fi
   s=$(stamp)
   while :; do
     if [ "$n" -eq 0 ]; then f="$D/log/${s}_${slug}_${kind}.md"; else f="$D/log/${s}_${slug}_${kind}-$n.md"; fi
@@ -565,7 +589,8 @@ chat.sh: coordination helper. All times UTC.
 
   new <slug>                          show log entries from others since your last read; advance your marker
   board                               print every status/*.md, held locks, queue and latest claims
-  post <slug> <kind> "<text>"         append a log entry. kinds: hello status claim release lock unlock ask alert done note
+  post <slug> <kind> "<text>" [--delivery-id <id>]
+                                      append a log entry. kinds: hello status claim release lock unlock ask alert done note
   migration <slug> <name> "<ref>"     claim the NEXT free migration number (checks fresh origin/main AND claims/)
   claim-number <slug> <N> <name> "<ref>"   claim one specific number (one you already created); fails if taken or <= main
   lock <name> <slug> ["<why>"]        take a lock. names: full-test-suite | main-freeze
@@ -604,7 +629,12 @@ case $cmd in
   post)
     need $# 3
     no_human "$1"
-    do_post "$1" "$2" "$3"
+    if [ $# -eq 3 ]; then
+      do_post "$1" "$2" "$3"
+    else
+      [[ $# -eq 5 && "$4" = --delivery-id && -n "$5" ]] || die "expected --delivery-id <id>"
+      do_post "$1" "$2" "$3" '' "$5"
+    fi
     ;;
 
   reply)

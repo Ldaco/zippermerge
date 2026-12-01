@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CHAT_ROOT, HUMAN, PR_REPO } from './config.mjs';
-import { PR_RATE_LIMIT_HEADER, requestPrApi } from './github-pr-pages.mjs';
+import { parsePrRateLimitDeadline, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { checkPrReadiness, loadPrDependencies, PR_REPO_PATTERN } from './pr-readiness.mjs';
 
 const run = promisify(execFile);
@@ -31,16 +31,51 @@ async function saveState(state) {
   await mkdir(stateDir, { recursive: true });
   const temporary = `${stateFile}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporary, JSON.stringify(state), 'utf8');
+    await writeFile(temporary, JSON.stringify(state), { encoding: 'utf8', flush: true });
     await rename(temporary, stateFile);
   } finally {
     await rm(temporary, { force: true });
   }
 }
 
-async function post(slug, kind, text) {
+function newDeliveryId() {
+  const stamp = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z').replace(/[-:]/g, '');
+  return `${stamp}-${BigInt(`0x${randomUUID().replaceAll('-', '')}`)}`;
+}
+
+async function restoreDeliveredNotices(state) {
+  for (const [key, { id, slug, kind, text }] of Object.entries(state.deliveries)) {
+    const match = /^(\d{8}T\d{6}Z)-(\d{1,39})$/.exec(id);
+    if (!match || !slugPattern.test(slug) || !['note', 'alert'].includes(kind) || typeof text !== 'string') {
+      throw new Error('invalid pending coordinator notice');
+    }
+    const file = `${match[1]}_${slug}_${kind}-${match[2]}.md`;
+    for (const directory of ['log', 'log/archive']) {
+      let content;
+      try {
+        content = await readFile(path.join(CHAT_ROOT, directory, file), 'utf8');
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+      if (!content.startsWith(`from: ${slug}\nkind: ${kind}\n`) || !content.endsWith(`\n\n${text}\n`)) {
+        throw new Error(`board log entry does not match pending notice ${id}`);
+      }
+      state.notices[key] = text;
+      delete state.deliveries[key];
+      break;
+    }
+  }
+}
+
+function forgetNotice(state, key) {
+  delete state.notices[key];
+  delete state.deliveries[key];
+}
+
+async function post({ slug, kind, text, id }) {
   const bash = process.env.ZM_COORDINATOR_BASH || 'bash';
-  await run(bash, [chatScript, 'post', slug, kind, text], {
+  await run(bash, [chatScript, 'post', slug, kind, text, '--delivery-id', id], {
     env: { ...process.env, CHAT_DIR: CHAT_ROOT.replaceAll('\\', '/') },
     windowsHide: true, timeout: 15000,
   });
@@ -93,13 +128,14 @@ async function fetchBoard() {
   }
 }
 
-function rememberBackoff(state, deadline) {
+async function rememberBackoff(state, deadline, checkpoint) {
   if (Number.isSafeInteger(deadline) && deadline > Date.now() && deadline > state.rateLimitUntil) {
     state.rateLimitUntil = deadline;
+    await checkpoint();
   }
 }
 
-async function pollPrs(state, notify, ciFlag) {
+async function pollPrs(state, notify, ciFlag, checkpoint) {
   if (!PR_REPO_PATTERN.test(PR_REPO)) {
     console.error('coordinator: ZM_PR_REPO must be a GitHub owner/repo');
     return 2;
@@ -110,8 +146,8 @@ async function pollPrs(state, notify, ciFlag) {
   }
   const response = await fetchBoard();
   if (!response.ok) throw new Error(`board returned HTTP ${response.status}`);
-  const deadlineHeader = response.headers.get(PR_RATE_LIMIT_HEADER);
-  if (/^\d+$/.test(deadlineHeader ?? '')) rememberBackoff(state, Number(deadlineHeader));
+  const dashboardDeadline = parsePrRateLimitDeadline(response.headers.get(PR_RATE_LIMIT_HEADER));
+  await rememberBackoff(state, dashboardDeadline, checkpoint);
   const dashboardBackoff = state.rateLimitUntil > Date.now();
   const { meta, prs } = dashboardBackoff ? {} : await response.json();
   if (dashboardBackoff || prs?.rateLimited) {
@@ -126,10 +162,18 @@ async function pollPrs(state, notify, ciFlag) {
   const inventoryError = prs && Object.hasOwn(prs, 'inventoryError') ? prs.inventoryError : prs?.error;
   if (!prs?.fetchedAt || inventoryError || !Array.isArray(prs.items)) throw new Error('board has no current pull request data');
 
+  let dashboardUnavailable = false;
   const request = async (command) => {
     if (state.rateLimitUntil > Date.now()) return { ok: false, err: 'GitHub rate-limit backoff active' };
+    const liveDeadline = await readDashboardPrRateLimit(boardUrl);
+    if (liveDeadline === null && dashboardDeadline !== null) {
+      dashboardUnavailable = true;
+      return { ok: false, err: 'dashboard backoff status is unavailable' };
+    }
+    await rememberBackoff(state, liveDeadline, checkpoint);
+    if (state.rateLimitUntil > Date.now()) return { ok: false, err: 'dashboard is in GitHub rate-limit backoff' };
     const result = await requestPrApi(command);
-    rememberBackoff(state, result.rateLimitUntil);
+    await rememberBackoff(state, result.rateLimitUntil, checkpoint);
     return result;
   };
   const owned = new Map(prs.items
@@ -144,25 +188,27 @@ async function pollPrs(state, notify, ciFlag) {
     const backingOff = state.rateLimitUntil > Date.now();
     // Publish each completed result before starting another PR. A rate limit
     // during later readiness checks still allows verified findings to be sent.
-    if (!backingOff || findings !== null) {
+    if ((!backingOff && !dashboardUnavailable) || findings !== null) {
       await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`);
     }
     if (findings !== null) verifiedReviews.add(number);
-    for (const { id, login, url } of findings ?? []) {
+    for (const { id, login, url, advisory } of findings ?? []) {
       const key = `${number}:${id}`;
       activeNotices.add(key);
-      await notify(key, 'note', `@${owner} Review findings from ${login} on ${PR_REPO}#${number} ${url}`);
+      const label = advisory ? `Advisory review findings from ${login} (same GitHub login as PR author)` : `Review findings from ${login}`;
+      await notify(key, 'note', `@${owner} ${label} on ${PR_REPO}#${number} ${url}`);
     }
+    if (dashboardUnavailable) throw new Error('dashboard backoff status is unavailable');
     if (backingOff) {
       await notify('backoff', 'note', 'Coordinator paused after a GitHub rate limit. It will retry after the backoff.');
       return 0;
     }
   }
-  delete state.notices.backoff;
-  for (const key of Object.keys(state.notices)) {
+  forgetNotice(state, 'backoff');
+  for (const key of new Set([...Object.keys(state.notices), ...Object.keys(state.deliveries)])) {
     const number = key.split(':', 1)[0];
     if (key === 'queue' || activeNotices.has(key) || (owned.has(number) && !verifiedReviews.has(number))) continue;
-    delete state.notices[key];
+    forgetNotice(state, key);
   }
   return 0;
 }
@@ -181,15 +227,32 @@ async function tick(args) {
   }
 
   const state = await loadState();
-  const notify = async (key, kind, text) => {
-    if (state.notices[key] === text) return;
-    await post(slug, kind, text);
-    state.notices[key] = text;
+  state.deliveries ??= {};
+  await restoreDeliveredNotices(state);
+  let pendingCheckpoint = Promise.resolve();
+  const checkpoint = () => {
+    pendingCheckpoint = pendingCheckpoint.catch(() => {}).then(() => saveState(state));
+    return pendingCheckpoint;
   };
-  if (!script) delete state.notices.queue;
+  const notify = async (key, kind, text) => {
+    if (state.notices[key] === text) {
+      delete state.deliveries[key];
+      return;
+    }
+    const pending = state.deliveries[key];
+    const delivery = pending?.text === text && pending.kind === kind && pending.slug === slug
+      ? pending : { id: newDeliveryId(), slug, kind, text };
+    state.deliveries[key] = delivery;
+    await checkpoint();
+    await post(delivery);
+    state.notices[key] = text;
+    delete state.deliveries[key];
+    await checkpoint();
+  };
+  if (!script) forgetNotice(state, 'queue');
   try {
     const results = await Promise.allSettled([
-      pollPrs(state, notify, ciFlag),
+      pollPrs(state, notify, ciFlag, checkpoint),
       script ? drainQueue(script, cap, notify) : 0,
     ]);
     let exitCode = 0;
@@ -203,7 +266,7 @@ async function tick(args) {
     }
     return exitCode;
   } finally {
-    await saveState(state);
+    await checkpoint();
   }
 }
 

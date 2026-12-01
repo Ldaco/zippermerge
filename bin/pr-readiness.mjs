@@ -116,7 +116,7 @@ async function summarizeReviews(reviewPages, head, prAuthor) {
 
       const login = review.author?.login;
       const reviewer = login?.toLowerCase();
-      if (reviewer === prAuthor) continue;
+      const advisory = reviewer === prAuthor;
       const body = review.body.trim();
       const { verdict, reviewedHead } = reviewHeadline(body);
       const currentHead = review.commit?.oid === head;
@@ -130,12 +130,14 @@ async function summarizeReviews(reviewPages, head, prAuthor) {
         if (!review.id || !review.url || !Number.isFinite(submittedAt)) {
           throw new Error('GitHub returned incomplete review findings data');
         }
-        findingsById.set(review.id, { id: review.id, url: review.url, login: login ?? 'unknown reviewer', reviewer, submittedAt });
+        findingsById.set(review.id, { id: review.id, url: review.url, login: login ?? 'unknown reviewer', reviewer, submittedAt, advisory });
       } else if (clearsFindings) {
         if (!Number.isFinite(submittedAt)) throw new Error(`GitHub returned no submission time for a review by ${login}`);
         findingsClearedAt.set(reviewer, Math.max(findingsClearedAt.get(reviewer) ?? -Infinity, submittedAt));
       }
 
+      // A shared login can report findings, but cannot establish independent review.
+      if (advisory) continue;
       if (!login) {
         if (state === 'CHANGES_REQUESTED') changesRequestedBy.add('unknown reviewer');
         continue;
@@ -208,7 +210,8 @@ async function checkReadiness({ pr, head, reviews, threadPages }, requireCi) {
   const realReviews = bodyReviews + inlineReviews.size;
 
   const reasons = [];
-  if (findings.length) reasons.push(`review findings from ${[...new Set(findings.map(({ login }) => login))].join(', ')}`);
+  const blockingReviewers = new Set(findings.filter(({ advisory }) => !advisory).map(({ login }) => login));
+  if (blockingReviewers.size) reasons.push(`review findings from ${[...blockingReviewers].join(', ')}`);
   if (pr.state !== 'OPEN') reasons.push(`PR state ${pr.state ?? 'unknown'}`);
   if (pr.isDraft !== false) reasons.push(pr.isDraft === true ? 'draft' : 'draft status unknown');
   if (!realReviews) reasons.push('no real review on current head');

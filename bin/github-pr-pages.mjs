@@ -5,6 +5,20 @@ export const PR_RATE_LIMIT_BACKOFF_MS = 15 * 60 * 1000;
 export const PR_RATE_LIMIT_HEADER = 'X-Zippermerge-Rate-Limit-Until';
 const RATE_LIMIT_RE = /rate[ -]limit|\bHTTP (?:403|429)\b|secondary|abuse/i;
 
+export function parsePrRateLimitDeadline(header) {
+  if (!/^\d+$/.test(header ?? '')) return null;
+  const deadline = Number(header);
+  return Number.isSafeInteger(deadline) ? deadline : null;
+}
+
+export async function readDashboardPrRateLimit(boardUrl) {
+  try {
+    const response = await fetch(boardUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000), redirect: 'error' });
+    if (response.ok) return parsePrRateLimitDeadline(response.headers.get(PR_RATE_LIMIT_HEADER));
+  } catch { /* no current rate-limit status */ }
+  return null;
+}
+
 function splitResponse(stdout) {
   const status = /^HTTP\/\S+ (\d{3})[^\r\n]*\r?\n/.exec(stdout);
   const boundary = status && /\r?\n\r?\n/.exec(stdout);

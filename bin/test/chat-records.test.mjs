@@ -144,3 +144,23 @@ test('new prints a long post in full before marking it read', (t) => {
   assert.match(ok('new', 'reader'), /line 40\r?\n@reader last line/);
   assert.match(ok('new', 'reader'), /NOTHING NEW/);
 });
+
+test('a delivery ID publishes one log record and survives archival', (t) => {
+  const { chat, ok, run } = scratchBoard(t);
+  const stamp = '20000101T000000Z';
+  const post = ['post', 'writer', 'note', 'notice text', '--delivery-id', `${stamp}-42`];
+  const name = `${stamp}_writer_note-42.md`;
+  const record = 'from: writer\nkind: note\nat: 2000-01-01T00:00:00Z\n\nnotice text\n';
+  assert.equal(ok(...post).trim(), `POSTED log/${name}`);
+  assert.equal(ok(...post).trim(), `POSTED log/${name}`);
+  assert.equal(readFileSync(path.join(chat, 'log', name), 'utf8'), record);
+  assert.deepEqual(readdirSync(path.join(chat, 'log')).sort(), [name, 'archive']);
+
+  ok('archive');
+  ok(...post);
+  const conflicting = [...post];
+  conflicting[3] = 'different text';
+  assert.equal(run(...conflicting).status, 1);
+  assert.deepEqual(readdirSync(path.join(chat, 'log')), ['archive']);
+  assert.equal(readFileSync(path.join(chat, 'log', 'archive', name), 'utf8'), record);
+});

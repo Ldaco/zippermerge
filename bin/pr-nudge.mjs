@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { PR_REPO } from './config.mjs';
-import { PR_RATE_LIMIT_HEADER, requestPrApi } from './github-pr-pages.mjs';
+import { PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { ciBlocker } from './pr-ci.mjs';
 import { holdFor } from './pr-holds.mjs';
 import { completeReviewThreads, openPrReviewPages } from './pr-review-pages.mjs';
@@ -29,12 +29,9 @@ let checkDashboardBackoff = false;
 let dashboardBlocker = '';
 
 async function dashboardBackoffReason() {
-  try {
-    const res = await fetch(BOARD_URL, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
-    const deadline = res.headers.get(PR_RATE_LIMIT_HEADER);
-    if (res.ok && /^\d+$/.test(deadline ?? '')) return deadline === '0' ? '' : 'dashboard is in GitHub rate-limit backoff';
-  } catch { /* no current rate-limit status */ }
-  return 'dashboard backoff status is unavailable';
+  const deadline = await readDashboardPrRateLimit(BOARD_URL);
+  if (deadline === null) return 'dashboard backoff status is unavailable';
+  return deadline > Date.now() ? 'dashboard is in GitHub rate-limit backoff' : '';
 }
 
 async function requestNudgePrApi(args) {
