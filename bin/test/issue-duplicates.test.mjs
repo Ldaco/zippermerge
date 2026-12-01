@@ -15,6 +15,9 @@ const [workspaceDisclosures, strayLogFile] = JSON.parse(
 const [lockRace, promptPlaceholders] = JSON.parse(
   readFileSync(new URL('fixtures/issue-duplicates-round5.json', import.meta.url), 'utf8'),
 );
+const migrationReports = JSON.parse(
+  readFileSync(new URL('fixtures/issue-duplicates-round6.json', import.meta.url), 'utf8'),
+);
 
 function issue(number, fingerprint, fields = {}) {
   return { number, state: 'open', body: `## Summary\n\n<!-- zm-fp: ${fingerprint} -->\n`, ...fields };
@@ -167,13 +170,38 @@ test('replays original #9, #20, #127 and #136 bodies as open issues', (t) => {
   ]);
 });
 
-test('does not flag #24 as a duplicate of #9 through a quoted setup command', (t) => {
+test('ignores the quoted setup command in #24 with or without a fingerprint', (t) => {
   const issue9 = historicalIssues.find(({ number }) => number === 9);
-  const { run, posts } = fixture(t, [[issue9, promptPlaceholders]]);
+  const withoutFingerprint = {
+    ...promptPlaceholders,
+    body: promptPlaceholders.body.replace(/^<!-- zm-fp:.*-->\r?\n/m, ''),
+  };
+  for (const report of [promptPlaceholders, withoutFingerprint]) {
+    const { run, posts } = fixture(t, [[issue9, report, issue(180, 'PROMPT.md:PROMPT.md:irrelevant')]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(posts(), []);
+    assert.equal(result.stdout.trim(), '');
+  }
+});
+
+test('does not flag #133 against #1 or #2 for a command that works correctly', (t) => {
+  const { run, posts } = fixture(t, [migrationReports]);
   const result = run('--comment');
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(posts(), []);
-  assert.equal(result.stdout.trim(), '');
+  assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }]);
+  assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (chat.sh:claim-number, chat.sh:migration)');
+});
+
+test('uses a leading Summary command unless the affected files point elsewhere', (t) => {
+  const { run } = fixture(t, [[
+    issue(1, 'tasks/run.sh:queue:old'),
+    issue(2, '', { body: '## Summary\n`tasks/run.sh queue` crashes.' }),
+    issue(3, '', { body: '## Summary\n`tasks/run.sh queue` appears in the outdated example.\n\n## Where\n`docs/setup.md:5`.' }),
+  ]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (tasks/run.sh:queue)');
 });
 
 test('retains both the break fingerprint and line-backed unlock location from #21', (t) => {
