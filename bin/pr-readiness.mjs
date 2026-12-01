@@ -78,9 +78,11 @@ async function fetchPullRequest(repo, number, query, cursor, request) {
   return data.pullRequest;
 }
 
-function bodyVerdict(body) {
+function reviewHeadline(body) {
   const headline = body.split(/\r?\n/, 1)[0].replaceAll('*', '').replace(/^#+\s+/, '');
-  return /(?:^|\s[-–—]\s+)verdict:\s*(findings|no findings)[.!]?\s*$/i.exec(headline)?.[1].toLowerCase();
+  const verdict = /(?:^|\s[-–—]\s+)verdict:\s*(findings|no findings|approve)[.!]?\s*$/i.exec(headline)?.[1].toLowerCase();
+  const reviewedHead = /^codex review of\s+(.+?)\s+[-–—]\s+verdict:/i.exec(headline)?.[1].replace(/^`([^`]+)`$/, '$1');
+  return { verdict, reviewedHead };
 }
 
 async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
@@ -101,11 +103,13 @@ async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
       const reviewer = login?.toLowerCase();
       if (reviewer === prAuthor) continue;
       const body = review.body.trim();
-      const verdict = bodyVerdict(body);
+      const { verdict, reviewedHead } = reviewHeadline(body);
       const currentHead = review.commit?.oid === head;
+      const clearanceComment = state === 'COMMENTED' && (verdict === 'approve' || verdict === 'no findings');
+      const matchesHeadline = reviewedHead === undefined || reviewedHead.toLowerCase() === head.toLowerCase();
       const submittedAt = Date.parse(review.submittedAt);
       const clearsFindings = reviewer && currentHead && (
-        state === 'APPROVED' || (state === 'COMMENTED' && verdict === 'no findings')
+        state === 'APPROVED' || (clearanceComment && matchesHeadline)
       );
       if (verdict === 'findings') {
         if (!review.id || !review.url || !Number.isFinite(submittedAt)) {
@@ -121,7 +125,8 @@ async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
         if (state === 'CHANGES_REQUESTED') changesRequestedBy.add('unknown reviewer');
         continue;
       }
-      if (currentHead && state !== 'CHANGES_REQUESTED' && verdict !== 'findings' && (body || inlineReviews.has(review.id))) {
+      const eligibleBody = body && (!clearanceComment || matchesHeadline);
+      if (currentHead && state !== 'CHANGES_REQUESTED' && verdict !== 'findings' && (eligibleBody || inlineReviews.has(review.id))) {
         realReviews++;
       }
       // A push or a comment doesn't supersede a reviewer's change request.
@@ -141,7 +146,7 @@ async function summarizeReviews(reviewPages, head, prAuthor, inlineReviews) {
   return { realReviews, changesRequestedBy: [...changesRequestedBy], findings };
 }
 
-async function checkReadiness(repo, number, { dependencies, request, requireCi }) {
+async function checkReadiness(repo, number, { request, requireCi }) {
   const fetchPage = (query, cursor) => fetchPullRequest(repo, number, query, cursor, request);
   const pr = await fetchPage(READINESS_QUERY);
   const author = pr.author?.login;
@@ -192,11 +197,6 @@ async function checkReadiness(repo, number, { dependencies, request, requireCi }
   if (pr.mergeStateStatus !== 'CLEAN') reasons.push(`merge state ${pr.mergeStateStatus ?? 'unknown'}`);
   if (requireCi && rollup === null) reasons.push('CI has not reported any checks (--require-ci)');
   if (rollup !== null && ci !== 'SUCCESS') reasons.push(`CI ${ci}`);
-  for (const dependency of dependencies) {
-    const [dependencyRepo, dependencyNumber] = dependency.split('#');
-    const required = await fetchPullRequest(dependencyRepo, dependencyNumber, MERGED_QUERY, null, request);
-    if (required.merged !== true) reasons.push(`waits for ${dependency} to merge`);
-  }
   return { head, ci, realReviews, reasons, findings };
 }
 
@@ -228,10 +228,13 @@ export async function runPrReady(args, {
     try {
       if (configError) throw configError;
       const required = dependencies.get(ref.toLowerCase()) ?? [];
-      const { head, ci, realReviews, reasons, findings } = await checkReadiness(target, number, {
-        dependencies: required, request, requireCi,
-      });
+      const { head, ci, realReviews, reasons, findings } = await checkReadiness(target, number, { request, requireCi });
       onFindings?.(number, findings);
+      for (const dependency of required) {
+        const [dependencyRepo, dependencyNumber] = dependency.split('#');
+        const dependencyPr = await fetchPullRequest(dependencyRepo, dependencyNumber, MERGED_QUERY, null, request);
+        if (dependencyPr.merged !== true) reasons.push(`waits for ${dependency} to merge`);
+      }
       if (reasons.length) {
         stdout(`NOT READY ${ref} - ${reasons.join('; ')}`);
         exitCode = 1;

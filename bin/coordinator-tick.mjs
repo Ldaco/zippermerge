@@ -130,21 +130,27 @@ async function pollPrs(state, notify, ciFlag) {
     });
     if (status === 2) return 2;
   }
-  if (state.rateLimitUntil > Date.now()) {
+  const backingOff = state.rateLimitUntil > Date.now();
+  if (backingOff) {
     await notify('backoff', 'note', 'Coordinator paused after a GitHub rate limit. It will retry after the backoff.');
-    return 0;
+  } else {
+    delete state.notices.backoff;
   }
-  delete state.notices.backoff;
   const activeNotices = new Set(owned.keys());
   for (const [index, [number, owner]] of [...owned].entries()) {
     const line = verdicts[index];
-    await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`);
-    for (const { id, login, url } of findingsByPr.get(number) ?? []) {
+    const findings = findingsByPr.get(number);
+    // A dependency lookup can trigger backoff after the review data has been verified.
+    if (!backingOff || (findings && line.startsWith('NOT READY '))) {
+      await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`);
+    }
+    for (const { id, login, url } of findings ?? []) {
       const key = `${number}:${id}`;
       activeNotices.add(key);
       await notify(key, 'note', `@${owner} Review findings from ${login} on ${PR_REPO}#${number} ${url}`);
     }
   }
+  if (backingOff) return 0;
   for (const key of Object.keys(state.notices)) {
     const number = key.split(':', 1)[0];
     if (key === 'queue' || activeNotices.has(key) || (owned.has(number) && !findingsByPr.has(number))) continue;

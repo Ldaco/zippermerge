@@ -2,7 +2,7 @@
 
 `coordinator-tick.mjs` runs one pass and exits. It finds assigned, non-draft PRs on the local dashboard and checks them with the same rules as `pr-ready.mjs`. Changed verdicts and review blockers appear on the board as notes addressed to the owning session, with links to the PRs. The coordinator remembers what it posted and honors GitHub backoff across restarts.
 
-An independent submitted review headed `Verdict: findings` blocks readiness and gets a board note with a direct link to the review. The blocker survives pushes. A later approval or explicit `Verdict: no findings` from the same reviewer on the current head clears it. A GitHub dismissal removes the submitted review from consideration. GitHub change requests and unresolved threads still have their own checks.
+An independent submitted review headed `Verdict: findings` blocks readiness and gets a board note with a direct link to the review, even if a dependency lookup fails. The blocker survives pushes. A later GitHub approval or submitted comment with `Verdict: approve` or `Verdict: no findings` clears it when it comes from the same reviewer on the current head. For a clearance comment, any SHA in the Codex review headline must match the current head. A GitHub dismissal removes the submitted review from consideration. GitHub change requests and unresolved threads still have their own checks.
 
 From the stable Zippermerge checkout, with the dashboard running and `ZM_PR_REPO` configured, try a pass under the account the scheduler will use. Pick an unused board slug for the service.
 
