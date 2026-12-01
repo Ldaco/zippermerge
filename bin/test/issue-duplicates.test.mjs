@@ -21,6 +21,34 @@ const suffixOrder = issue(20, 'chat.sh:new:marker-suffix-order', {
   title: 'Same-second -N log entries sort before the read marker and are never shown',
 });
 
+// Relevant excerpts from the historical reports, treated as open for the scan.
+const macArchive = {
+  number: 129,
+  state: 'open',
+  body: [
+    '## Summary',
+    '`archive` computes its cutoff with GNU `date -d`.',
+    '',
+    '## Where',
+    "`chat.sh:399`: `cutoff=$(date -u -d '3 days ago' +%Y%m%dT%H%M%SZ)`, under `set -euo pipefail` (line 5).",
+    '',
+    '## Steps to reproduce',
+    '1. On macOS, run `bash chat.sh archive`.',
+  ].join('\n'),
+};
+const bsdHardening = issue(159, '', {
+  body: [
+    '## Summary',
+    'Non-blocking hardening notes from the independent review of PR #154 (merged), all in `chat.sh`:',
+    '',
+    '1. **excl_write depends on English error text (`chat.sh` near line 273).** The message varies by locale.',
+    '2. **`archive` on BSD (`chat.sh` near line 576).** On macOS `date -d` is the daylight-saving flag.',
+    '3. **`board` on BSD (`chat.sh` near line 465).** `date -u -r "$f"` takes seconds on BSD.',
+    '',
+    '<!-- zm-fp: chat.sh:excl_write-locale-bsd-date -->',
+  ].join('\r\n'),
+});
+
 function fixture(t, issues, comments = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'zm-issue-duplicates-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -77,6 +105,45 @@ test('finds #9 and #20 by file and symbol across open-issue pages', (t) => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '#20 possible duplicate of #9 (chat.sh:new)');
   assert.deepEqual(posts(), []);
+});
+
+test('finds #129 and #159 through their historical issue bodies', (t) => {
+  const { run } = fixture(t, [[bsdHardening, macArchive]]);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#159 possible duplicate of #129 (chat.sh:archive)');
+});
+
+test('reports each location but posts once per issue pair across repeated scans', (t) => {
+  const { run, posts } = fixture(t, [[
+    issue(3, '', { body: 'See `chat.sh:excl_write` and `chat.sh:board` for details.' }),
+    macArchive,
+    bsdHardening,
+    issue(160, 'chat.sh:board:another-bug', { body: [
+      '<!-- zm-fp: chat.sh:board:another-bug -->',
+      'Compare with `chat.sh:archive`.',
+    ].join('\n') }),
+    issue(161, 'coordinator:loop:durability'),
+    issue(162, 'coordinator:loop:retries', { body: [
+      '<!-- zm-fp: coordinator:loop:retries -->',
+      'See `chat.sh:465` and `chat.sh:excl_write-locale-bsd-date`.',
+    ].join('\n') }),
+  ]]);
+  for (let i = 0; i < 2; i += 1) {
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+      '#159 possible duplicate of #3 (chat.sh:excl_write)',
+      '#159 possible duplicate of #129 (chat.sh:archive)',
+      '#159 possible duplicate of #3 (chat.sh:board)',
+      '#160 possible duplicate of #3 (chat.sh:board)',
+    ]);
+  }
+  assert.deepEqual(posts(), [
+    { number: 159, body: 'possible duplicate of #3' },
+    { number: 159, body: 'possible duplicate of #129' },
+    { number: 160, body: 'possible duplicate of #3' },
+  ]);
 });
 
 test('posts one comment per newer issue and skips comments from previous scans', (t) => {
