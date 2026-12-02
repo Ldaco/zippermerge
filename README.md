@@ -88,3 +88,7 @@ GitHub Actions runs `npm test` with Node 22 on hosted Ubuntu and Windows runners
 ## Contributing
 
 For the test-first workflow and independent review requirements, see [Contributing](CONTRIBUTING.md).
+
+## License
+
+Zippermerge is licensed under the [MIT License](LICENSE).
