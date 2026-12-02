@@ -1,6 +1,7 @@
 {
   "name": "zippermerge",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Keeps parallel coding agents from colliding, and shows you how they are talking.",
   "private": true,
   "type": "module",
