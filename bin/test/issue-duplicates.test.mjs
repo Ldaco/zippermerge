@@ -218,6 +218,9 @@ for (const [label, summary, where, marker, matches] of [
   ['corroborated command', '`tasks/run.sh queue` prints entries.', '`queue` in `tasks/run.sh`', 'tasks/run.sh:poll:old', true],
   ['neutral legacy name', '`tasks/run.sh queue` prints entries.', '`tasks/run.sh:5`', 'tasks/run.sh:queue-marker:old', false],
   ['legacy name and failure outcome', '`tasks/run.sh queue` updates a cursor, so pending items are skipped.', '`tasks/run.sh:5`', 'tasks/run.sh:queue-cursor:old', true],
+  ['negated outcome', '`tasks/run.sh queue` updates a cursor, so no pending items are skipped.', '`tasks/run.sh:5`', 'tasks/run.sh:queue-cursor:old', false],
+  ['unrelated outcome', '`tasks/run.sh queue` updates a cursor. The consumer crashes, so pending items are dropped.', '`tasks/run.sh:5`', 'tasks/run.sh:queue-cursor:old', false],
+  ['compact Where pair', '`tasks/run.sh queue` prints entries.', '`tasks/run.sh:queue`', 'tasks/run.sh:poll:old', true],
   ['partial legacy name', '`tasks/run.sh queue` updates a cursor, so pending items are skipped.', '`tasks/run.sh:5`', 'tasks/run.sh:queued-cursor:old', false],
 ]) {
   test(`leading Summary command evidence: ${label}`, (t) => {
