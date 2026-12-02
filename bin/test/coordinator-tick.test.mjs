@@ -15,7 +15,7 @@ function scratchBoard(t) {
   const mock = path.join(root, 'mock.mjs');
   writeFileSync(mock, `
     import childProcess from 'node:child_process';
-    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
     import os from 'node:os';
     import path from 'node:path';
@@ -37,7 +37,13 @@ function scratchBoard(t) {
         const headers = replay?.liveHeaders?.[headCalls++];
         return new Response(null, { headers });
       }
-      if (replay) return Response.json(replay.board, { headers: replay.headers });
+      if (replay) {
+        if (replay.ownerBeforePost && existsSync(path.join(root, 'owner-changed'))) {
+          const { prs } = replay.board;
+          return Response.json({ ...replay.board, prs: { ...prs, items: prs.items.map((pr) => ({ ...pr, owner: replay.ownerBeforePost })) } });
+        }
+        return Response.json(replay.board, { headers: replay.headers });
+      }
       boardCalls++;
       if (mode === 'board-offline' || (mode === 'board-starting' && boardCalls === 1)) {
         throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
@@ -51,7 +57,14 @@ function scratchBoard(t) {
     const execFile = childProcess.execFile;
     childProcess.execFile = (command, args, opts, callback) => {
       if (command !== 'gh') {
-        if (replay?.interruptBeforeAppend && args[1] === 'post') process.exit(72);
+        if (replay?.interruptBeforeAppend && args[1] === 'post') {
+          writeFileSync(path.join(root, 'interrupted-post.json'), JSON.stringify(args.slice(1)));
+          process.exit(72);
+        }
+        if (args[1] === 'post' && args[4].includes(' READY ')) {
+          if (replay?.holdBeforePost) writeFileSync(path.join(root, 'state', 'pr-holds.json'), JSON.stringify(replay.holdBeforePost));
+          if (replay?.ownerBeforePost) writeFileSync(path.join(root, 'owner-changed'), '');
+        }
         if (args[1] === 'post' && (replay?.advanceReader || replay?.lateDelivery)) {
           const chat = (...params) => {
             const result = childProcess.spawnSync(command, [args[0], ...params], { ...opts, encoding: 'utf8' });
@@ -63,8 +76,7 @@ function scratchBoard(t) {
             writeFileSync(path.join(root, 'early-read'), chat('new', 'agent'));
           }
           if (replay.lateDelivery) {
-            const { id, slug, kind, text } = replay.lateDelivery;
-            chat('post', slug, kind, text, '--delivery-id', id);
+            chat(...replay.lateDelivery);
           }
         }
         if (replay?.interruptAfterAppend && args[1] === 'post') {
@@ -161,16 +173,20 @@ function scratchBoard(t) {
     return result;
   }
   const replay = (input) => run('', { TEST_COORDINATOR_REPLAY: JSON.stringify(input) });
-  function chat(...args) {
+  function runChat(...args) {
     const result = spawnSync('bash', [chatScript, ...args], {
       cwd: root, encoding: 'utf8', windowsHide: true,
       env: { ...process.env, CHAT_DIR: root.replaceAll('\\', '/'), ZM_HUMAN: 'human' },
     });
     assert.ifError(result.error);
+    return result;
+  }
+  function chat(...args) {
+    const result = runChat(...args);
     assert.equal(result.status, 0, result.stderr);
     return result.stdout;
   }
-  return { root, drainer, ok, run, posts, replay, chat };
+  return { root, drainer, ok, run, posts, replay, chat, runChat };
 }
 
 test('independent coordinator runs forward changed readiness and review blockers to the board', (t) => {
@@ -535,17 +551,55 @@ test('an old publisher completing after recovery starts shares the retry deliver
   const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
   const interrupted = replay({ ...input, noticeTime: '2026-12-01T18:00:00Z', interruptBeforeAppend: true });
   assert.equal(interrupted.status, 72, interrupted.stderr);
-  const stateFile = path.join(root, 'state', 'coordinator-tick.json');
-  const { deliveries } = JSON.parse(readFileSync(stateFile, 'utf8'));
+  const lateDelivery = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
   assert.deepEqual(posts(), []);
 
   // The first publisher resumes after the retry's checkpoint, just before its append.
-  const restarted = replay({ ...input, noticeTime: '2026-12-01T18:02:00Z', lateDelivery: deliveries['123'] });
+  const restarted = replay({ ...input, noticeTime: '2026-12-01T18:02:00Z', lateDelivery });
   assert.equal(restarted.status, 0, restarted.stderr);
   const posted = posts().filter((entry) => entry.includes('@agent READY example/repo#123'));
   assert.equal(posted.length, 1);
   assert.match(chat('new', 'agent'), /@agent READY example\/repo#123/);
   assert.match(chat('new', 'agent'), /NOTHING NEW/);
+});
+
+test('a superseded publisher cannot append READY after recovery announces a landing hold', (t) => {
+  const { replay, runChat, posts, root } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest({ baseRefName: 'main' }) } };
+  const interrupted = replay({ ...input, interruptBeforeAppend: true });
+  assert.equal(interrupted.status, 72, interrupted.stderr);
+  const oldPost = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+  writeFileSync(path.join(root, 'state', 'pr-holds.json'), JSON.stringify({ byNumber: { 123: 'wait for release' } }));
+
+  const restarted = replay(input);
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.match(posts().join('\n'), /@agent NOT READY .*hold: wait for release/);
+  const resumed = runChat(...oldPost);
+  assert.doesNotMatch(posts().join('\n'), /@agent READY/);
+  assert.equal(resumed.status, 75, resumed.stderr);
+  assert.equal(replay(input).status, 0);
+  assert.equal(posts().length, 1);
+});
+
+test('publication rechecks a landing hold applied after READY was queued', (t) => {
+  const { replay, posts } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest({ baseRefName: 'main' }) } };
+  const result = replay({ ...input, holdBeforePost: { byNumber: { 123: 'wait for release' } } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(posts().join('\n'), /@agent READY/);
+  assert.equal(replay(input).status, 0);
+  assert.match(posts().join('\n'), /@agent NOT READY .*hold: wait for release/);
+});
+
+test('publication rechecks ownership after READY was queued', (t) => {
+  const { replay, posts } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest({ baseRefName: 'main' }) } };
+  const result = replay({ ...input, ownerBeforePost: 'new-owner' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(posts().join('\n'), /@agent READY/);
+  const reassigned = replay({ ...input, board: replayBoard([{ number: 123, owner: 'new-owner' }]) });
+  assert.equal(reassigned.status, 0, reassigned.stderr);
+  assert.match(posts().join('\n'), /@new-owner READY/);
 });
 
 for (const [caseName, rules, base, reason] of [
