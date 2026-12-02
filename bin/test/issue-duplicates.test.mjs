@@ -185,24 +185,49 @@ test('ignores the quoted setup command in #24 with or without a fingerprint', (t
   }
 });
 
-test('does not flag #133 against #1 or #2 for a command that works correctly', (t) => {
-  const { run, posts } = fixture(t, [migrationReports]);
-  const result = run('--comment');
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }]);
-  assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (chat.sh:claim-number, chat.sh:migration)');
-});
+const [firstMigration, secondMigration, fourDigitMigration] = migrationReports;
+const reorderedSummary = '## Summary\n`chat.sh migration` correctly issues numbers of 1000 and up. The guard and the dashboard ignore those four-digit files.\n\n';
+for (const [label, report] of [
+  ['original', fourDigitMigration],
+  ['reordered', { ...fourDigitMigration, body: reorderedSummary + fourDigitMigration.body.slice(fourDigitMigration.body.indexOf('## Where')) }],
+]) {
+  test(`retains #119 and #136 without posting on ${label} #133`, (t) => {
+    const logReport = historicalIssues.find(({ number }) => number === 136);
+    const { run, posts } = fixture(t, [[firstMigration, secondMigration, strayLogFile, report, logReport]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(posts(), [
+      { number: 2, body: 'possible duplicate of #1' },
+      { number: 136, body: 'possible duplicate of #119' },
+    ]);
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+      '#2 possible duplicate of #1 (chat.sh:claim-number, chat.sh:migration)',
+      '#136 possible duplicate of #119 (chat.sh:new)',
+    ]);
+  });
+}
 
-test('uses a leading Summary command unless the affected files point elsewhere', (t) => {
-  const { run } = fixture(t, [[
-    issue(1, 'tasks/run.sh:queue:old'),
-    issue(2, '', { body: '## Summary\n`tasks/run.sh queue` crashes.' }),
-    issue(3, '', { body: '## Summary\n`tasks/run.sh queue` appears in the outdated example.\n\n## Where\n`docs/setup.md:5`.' }),
-  ]]);
-  const result = run();
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (tasks/run.sh:queue)');
-});
+for (const [label, summary, where, marker, matches] of [
+  ['direct failure', '`tasks/run.sh queue` crashes.', '', '', true],
+  ['running command', 'Running `sh ./tasks/run.sh queue` hangs.', '', '', true],
+  ['different affected file', '`tasks/run.sh queue` fails.', '`docs/setup.md:5`', '', false],
+  ['setup alone', '`tasks/run.sh queue` populates the queue.', '', '', false],
+  ['failure of another subject', '`tasks/run.sh queue` succeeds but the consumer crashes.', '`tasks/run.sh:5`', '', false],
+  ['other symbol in the same file', '`tasks/run.sh queue` prints entries.', '`drain` in `tasks/run.sh:5`', '', false],
+  ['symbol belongs to another file', '`tasks/run.sh queue` prints entries.', '`tasks/run.sh:5`. `queue` in `other.sh:7`', '', false],
+  ['corroborated command', '`tasks/run.sh queue` prints entries.', '`queue` in `tasks/run.sh`', 'tasks/run.sh:poll:old', true],
+  ['neutral legacy name', '`tasks/run.sh queue` prints entries.', '`tasks/run.sh:5`', 'tasks/run.sh:queue-marker:old', false],
+  ['legacy name and failure outcome', '`tasks/run.sh queue` updates a cursor, so pending items are skipped.', '`tasks/run.sh:5`', 'tasks/run.sh:queue-cursor:old', true],
+  ['partial legacy name', '`tasks/run.sh queue` updates a cursor, so pending items are skipped.', '`tasks/run.sh:5`', 'tasks/run.sh:queued-cursor:old', false],
+]) {
+  test(`leading Summary command evidence: ${label}`, (t) => {
+    const body = [`## Summary\n${summary}`, `## Where\n${where}`, marker && `<!-- zm-fp: ${marker} -->`].join('\n\n');
+    const { run, posts } = fixture(t, [[issue(1, 'tasks/run.sh:queue:old'), issue(2, '', { body })]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(posts(), matches ? [{ number: 2, body: 'possible duplicate of #1' }] : []);
+  });
+}
 
 test('retains both the break fingerprint and line-backed unlock location from #21', (t) => {
   const { run, posts } = fixture(t, [[
