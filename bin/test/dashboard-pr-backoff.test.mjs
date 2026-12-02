@@ -9,8 +9,10 @@ import { pathToFileURL } from 'node:url';
 // Drive the dashboard's normal pollers without opening a port or contacting GitHub.
 const harness = String.raw`
 import cp from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 
 const timeouts = new Map();
@@ -29,6 +31,7 @@ const calls = [];
 const checks = new Map();
 const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors', 'ci-enrichment-404'].includes(limit);
 let secondCiPass = false;
+let featureWorktree = 'old-tree';
 let inventory;
 let nudgeStderr;
 let finishNudge;
@@ -45,6 +48,10 @@ cp.execFile = (cmd, args, opts, cb) => {
     const error = limit === 'nudge' ? 'pr-nudge: skipping during GitHub rate-limit backoff\n' : '';
     return cb(null, '', error);
   }
+  if (limit === 'publication-owner' && cmd === 'git' && args.includes('worktree') && args.includes('--porcelain')) {
+    const listing = featureWorktree ? 'worktree ' + path.join(process.env.ZM_REPO, featureWorktree) + '\nbranch refs/heads/feature\n' : '';
+    return cb(null, listing, '');
+  }
   if (cmd !== 'gh') return cb(null, '', '');
   const endpoint = args[1];
   const send = (body, status = 200, headers = '', stderr = '') => {
@@ -53,7 +60,8 @@ cp.execFile = (cmd, args, opts, cb) => {
   };
   if (endpoint.includes('state=open') || endpoint === 'graphql') {
     calls.push('open');
-    const nodes = limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
+    const nodes = limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'main', isDraft: false }]
+      : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
     const body = { data: { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: false } } } } };
     if (limit === 'open') return send({}, 429, '', 'gh: Too Many Requests (HTTP 429)');
@@ -106,9 +114,9 @@ await import(process.env.TEST_DASHBOARD_URL);
 const ordered = { open: 3000, merged: 5000, nudge: 20000 };
 const fire = async (cb) => { cb?.(); await new Promise(setImmediate); };
 const startup = (name) => fire(timeouts.get(ordered[name]));
-async function boardResponse(method) {
+async function boardResponse(method, url = '/api/board') {
   let response;
-  await handleRequest({ method, url: '/api/board', headers: { host: '127.0.0.1:4747' } }, {
+  await handleRequest({ method, url, headers: { host: '127.0.0.1:4747' } }, {
     writeHead(status, headers) { response = { status, headers }; }, end(body) { response.body = body; },
   });
   return response;
@@ -149,6 +157,25 @@ if (limit === 'inflight-ci') {
   await fire(() => { checks.get('status-1')(); checks.get('2')(200); checks.get('4')(200); });
   now += 3000;
   result = { before, during, afterFailure, completed: await readChecks() };
+} else if (limit === 'publication-owner') {
+  const status = path.join(process.env.CHAT_DIR, 'status');
+  mkdirSync(status);
+  function writeStatus(owner, fields) {
+    writeFileSync(path.join(status, owner + '.md'), '# ' + owner + '\n' + fields + '\n');
+  }
+  const readPublication = async () => JSON.parse((await boardResponse('GET', '/api/board?publication=1')).body);
+  writeStatus('old-owner', 'Worktrees/branches: old-tree\nCurrent: working on #1');
+  writeStatus('new-owner', 'Worktrees/branches: new-tree');
+  await startup('open');
+  const before = (await readBoard()).items[0].owner;
+  featureWorktree = 'new-tree';
+  const cached = (await readBoard()).items[0].owner;
+  const byBranch = await readPublication();
+  featureWorktree = null;
+  writeStatus('old-owner', 'Worktrees/branches: old-tree');
+  writeStatus('triage', 'Current: working on #1');
+  const byMention = await readPublication();
+  result = { before, cached, byBranch, byMention };
 } else if (limit === 'cached') {
   const before = (await readBoard()).rateLimited;
   now += 1000;
@@ -311,6 +338,14 @@ test('a cached board response exposes the current backoff when it starts and exp
   assert.deepEqual(flags, { before: false, after: true, nearEnd: true, expired: false });
   assert.deepEqual(calls, ['merged']);
   assert.match(nudgeOutput.join('\n'), /skipping during GitHub rate-limit backoff/);
+});
+
+test('publication sees a reassigned branch and an updated PR mention while the board is cached', (t) => {
+  const { before, cached, byBranch, byMention } = runScenario(t, 'publication-owner');
+  assert.equal(before, 'old-owner');
+  assert.equal(cached, 'old-owner');
+  assert.equal(byBranch.pr?.owner, 'new-owner', 'publication must prefer the current branch owner over the old status mention');
+  assert.equal(byMention.pr?.owner, 'triage', 'publication must read the current status when no worktree has the head branch');
 });
 
 test('HEAD reads the live board backoff without a snapshot body', (t) => {

@@ -31,17 +31,23 @@ function scratchBoard(t) {
     if (replay?.now !== undefined) Date.now = () => replay.now;
     let headCalls = 0;
     globalThis.fetch = async (url, { method = 'GET' } = {}) => {
-      if (String(url) !== 'http://127.0.0.1:4747/api/board') throw new Error('unexpected request');
+      const target = new URL(url);
+      if (target.origin + target.pathname !== 'http://127.0.0.1:4747/api/board') throw new Error('unexpected request');
+      const publication = target.searchParams.get('publication');
       if (method === 'HEAD') {
         const headers = replay?.liveHeaders?.[headCalls++];
         return new Response(null, { headers });
       }
       if (replay) {
-        if (replay.ownerBeforePost && existsSync(path.join(root, 'owner-changed'))) {
-          const { prs } = replay.board;
-          return Response.json({ ...replay.board, prs: { ...prs, items: prs.items.map((pr) => ({ ...pr, owner: replay.ownerBeforePost })) } });
-        }
-        return Response.json(replay.board, { headers: replay.headers });
+        const { prs } = replay.board;
+        const posting = existsSync(path.join(root, 'posting'));
+        const items = prs.items.map((pr) => ({
+          ...pr,
+          ...(publication && posting && 'ownerBeforePost' in replay && { owner: replay.ownerBeforePost }),
+          ...(posting && replay.checksBeforePost && { checks: replay.checksBeforePost }),
+        }));
+        if (publication) return Response.json({ pr: items.find((pr) => String(pr.number) === publication) ?? null });
+        return Response.json({ ...replay.board, prs: { ...prs, items } }, { headers: replay.headers });
       }
       const startup = path.join(root, 'board-started');
       const starting = mode === 'board-starting' && !existsSync(startup);
@@ -49,22 +55,28 @@ function scratchBoard(t) {
       if (mode === 'board-offline' || starting) {
         throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
       }
+      const pr = { number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false, sha: 'a'.repeat(40), baseRef: 'main' };
+      if (publication) return Response.json({ pr });
       return Response.json({ meta: { stale: mode === 'stale-owner' }, prs: {
         fetchedAt: new Date().toISOString(), rateLimited: mode === 'board-backoff',
-        items: [{ number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false, sha: 'a'.repeat(40), baseRef: 'main' }],
+        items: [pr],
       } });
     };
     const connection = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
     const execFile = childProcess.execFile;
     childProcess.execFile = (command, args, opts, callback) => {
       if (command !== 'gh') {
+        if (replay?.interruptBeforeCheckpoint && args[1] === 'coordinator-checkpoint') {
+          writeFileSync(path.join(root, 'interrupted-checkpoint.json'), JSON.stringify(args.slice(1)));
+          process.exit(73);
+        }
         if (replay?.interruptBeforeAppend && args[1] === 'post') {
           writeFileSync(path.join(root, 'interrupted-post.json'), JSON.stringify(args.slice(1)));
           process.exit(72);
         }
-        if (args[1] === 'post' && args[4].includes(' READY ')) {
-          if (replay?.holdBeforePost) writeFileSync(path.join(root, 'state', 'pr-holds.json'), JSON.stringify(replay.holdBeforePost));
-          if (replay?.ownerBeforePost) writeFileSync(path.join(root, 'owner-changed'), '');
+        if (args[1] === 'post') {
+          writeFileSync(path.join(root, 'posting'), '');
+          if (replay?.holdBeforePost && args[4].includes(' READY ')) writeFileSync(path.join(root, 'state', 'pr-holds.json'), JSON.stringify(replay.holdBeforePost));
         }
         if (args[1] === 'post' && (replay?.advanceReader || replay?.lateDelivery)) {
           const chat = (...params) => {
@@ -609,16 +621,43 @@ test('publication rechecks a landing hold applied after READY was queued', (t) =
   assert.match(posts().join('\n'), /@agent NOT READY .*hold: wait for release/);
 });
 
-test('publication rechecks ownership after READY was queued', (t) => {
-  const { replay, posts } = scratchBoard(t);
-  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest({ baseRefName: 'main' }) } };
-  const result = replay({ ...input, ownerBeforePost: 'new-owner' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.doesNotMatch(posts().join('\n'), /@agent READY/);
-  const reassigned = replay({ ...input, board: replayBoard([{ number: 123, owner: 'new-owner' }]) });
-  assert.equal(reassigned.status, 0, reassigned.stderr);
-  assert.match(posts().join('\n'), /@new-owner READY/);
-});
+for (const [label, data, expected] of [
+  ['READY', {}, [/READY/]],
+  ['NOT READY and review link', { findings: true }, [/NOT READY/, /Review findings from reviewer/]],
+  ['advisory review link', { findings: true, author: { login: 'reviewer' } }, [/NOT READY/, /Advisory review findings/]],
+]) {
+  test(`publication rechecks ownership for ${label} while the board still shows the former owner`, (t) => {
+    const { replay, posts } = scratchBoard(t);
+    const github = { 'example/repo#123': replayPullRequest(data) };
+    const first = replay({ board: replayBoard(), github, ownerBeforePost: 'new-owner' });
+    assert.equal(first.status, 0, first.stderr);
+    assert.deepEqual(posts(), []);
+    const next = replay({ board: replayBoard([{ number: 123, owner: 'new-owner' }]), github });
+    assert.equal(next.status, 0, next.stderr);
+    assert.equal(posts().length, expected.length);
+    for (const pattern of expected) assert.ok(posts().some((post) => post.includes('@new-owner ') && pattern.test(post)));
+  });
+}
+
+for (const [label, checks, blocked] of [
+  ['failed check run', { failure: 1 }, true],
+  ['failed commit status', { conclusion: 'failure' }, true],
+  ['pending check run with partial results', { pending: 1, conclusion: 'unknown' }, true],
+  ['pending commit status', { conclusion: 'pending' }, true],
+  ['incomplete dashboard enrichment', { conclusion: 'unknown' }, false],
+]) {
+  test(`publication checks same-head CI for a ${label} after GitHub returned SUCCESS`, (t) => {
+    const { replay, posts } = scratchBoard(t);
+    const board = replayBoard([{ number: 123, owner: 'agent', checks: { conclusion: 'success' } }]);
+    const input = { board, github: { 'example/repo#123': replayPullRequest() } };
+    const result = replay({ ...input, checksBeforePost: checks });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(posts().length, blocked ? 0 : 1);
+    assert.equal(replay(input).status, 0);
+    assert.equal(posts().length, 1);
+    assert.match(posts()[0], /@agent READY/);
+  });
+}
 
 for (const [caseName, rules, base, reason] of [
   ['an explicit PR hold', { byNumber: { 123: 'wait for the release' }, notHeld: [123] }, 'main', 'wait for the release'],
@@ -641,5 +680,55 @@ for (const [caseName, rules, base, reason] of [
     assert.match(notices, new RegExp(`@agent NOT READY example/repo#123 .*hold: ${reason}`));
     assert.doesNotMatch(notices, /@agent READY/);
     assert.ok(notices.includes(reviewLink));
+  });
+}
+
+for (const outcome of ['NOT READY', 'dashboard backoff']) {
+  test(`a delayed READY checkpoint cannot overwrite a recovered ${outcome}`, (t) => {
+    const { root, replay, runChat, posts } = scratchBoard(t);
+    const stateDir = path.join(root, 'state');
+    const stateFile = path.join(stateDir, 'coordinator-tick.json');
+    const previousNotice = 'A notice recorded by an earlier coordinator';
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(stateFile, JSON.stringify({ rateLimitUntil: 0, notices: { 123: previousNotice } }));
+
+    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() }, now: replayNow };
+    const delayed = replay({ ...input, interruptBeforeCheckpoint: true });
+    assert.equal(delayed.status, 73, delayed.stderr);
+    const oldCheckpoint = JSON.parse(readFileSync(path.join(root, 'interrupted-checkpoint.json'), 'utf8'));
+    const prepared = oldCheckpoint.find((arg) => arg.endsWith('.tmp'));
+    const { id, slug, kind, text } = JSON.parse(readFileSync(path.join(stateDir, prepared), 'utf8')).deliveries['123'];
+    assert.match(text, /@agent READY/);
+
+    const deadline = replayNow + 20 * 60 * 1000;
+    const recovery = outcome === 'NOT READY'
+      ? { ...input, github: { 'example/repo#123': replayPullRequest({ mergeStateStatus: 'DIRTY' }) } }
+      : { ...input, headers: { 'X-Zippermerge-Rate-Limit-Until': String(deadline) } };
+    const recovered = replay(recovery);
+    assert.equal(recovered.status, 0, recovered.stderr);
+    const saved = readFileSync(stateFile, 'utf8');
+    const state = JSON.parse(saved);
+    if (outcome === 'NOT READY') {
+      assert.match(state.notices['123'], /@agent NOT READY .*merge state DIRTY/);
+      assert.equal(posts().length, 1);
+    } else {
+      assert.equal(state.rateLimitUntil, deadline);
+      assert.equal(state.notices['123'], previousNotice);
+      assert.deepEqual(posts(), []);
+    }
+
+    const resumed = runChat(oldCheckpoint, input);
+    assert.notEqual(resumed.status, 0, resumed.stderr);
+    assert.equal(readFileSync(stateFile, 'utf8'), saved);
+    const oldPost = ['post', slug, kind, text, '--delivery-id', id, '--coordinator-key', '123'];
+    assert.equal(runChat(oldPost, input).status, 75);
+    assert.doesNotMatch(posts().join('\n'), /@agent READY/);
+    const log = posts();
+    const calls = path.join(root, 'gh-calls');
+    const beforeRestart = readFileSync(calls, 'utf8');
+    const restarted = replay(outcome === 'NOT READY' ? recovery : { ...input, now: deadline - 1 });
+    assert.equal(restarted.status, 0, restarted.stderr);
+    assert.deepEqual(posts(), log);
+    if (outcome === 'dashboard backoff') assert.equal(readFileSync(calls, 'utf8'), beforeRestart);
   });
 }
