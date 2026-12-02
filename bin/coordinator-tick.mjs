@@ -31,10 +31,12 @@ async function loadState() {
 
 async function saveState(state) {
   await mkdir(stateDir, { recursive: true });
-  const temporary = `${stateFile}.${randomUUID()}.tmp`;
+  const revision = randomUUID();
+  const temporary = `${stateFile}.${revision}.tmp`;
   try {
-    await writeFile(temporary, JSON.stringify(state), { encoding: 'utf8', flush: true });
-    await chat('coordinator-checkpoint', path.basename(temporary));
+    await writeFile(temporary, JSON.stringify({ ...state, revision }), { encoding: 'utf8', flush: true });
+    await chat('coordinator-checkpoint', path.basename(temporary), state.revision ?? 'initial');
+    state.revision = revision;
   } finally {
     await rm(temporary, { force: true });
   }
@@ -207,14 +209,14 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
     // during later readiness checks still allows verified findings to be sent.
     if ((!backingOff && !dashboardUnavailable) || findings !== null) {
       const readyFor = ready ? { number, owner, head, baseRef } : null;
-      await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`, readyFor);
+      await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`, owner, readyFor);
     }
     if (findings !== null) verifiedReviews.add(number);
     for (const { id, login, url, advisory } of findings ?? []) {
       const key = `${number}:${id}`;
       activeNotices.add(key);
       const label = advisory ? `Advisory review findings from ${login} (same GitHub login as PR author)` : `Review findings from ${login}`;
-      await notify(key, 'note', `@${owner} ${label} on ${PR_REPO}#${number} ${url}`);
+      await notify(key, 'note', `@${owner} ${label} on ${PR_REPO}#${number} ${url}`, owner);
     }
     if (dashboardUnavailable) throw new Error('dashboard backoff status is unavailable');
     if (backingOff) {
@@ -252,7 +254,7 @@ async function tick(args) {
     pendingCheckpoint = pendingCheckpoint.catch(() => {}).then(() => saveState(state));
     return pendingCheckpoint;
   };
-  const notify = async (key, kind, text, readyFor = null) => {
+  const notify = async (key, kind, text, owner = null, readyFor = null) => {
     const pending = state.deliveries[key];
     if (state.notices[key] === text) {
       if (pending) {
@@ -261,9 +263,9 @@ async function tick(args) {
       }
       return;
     }
-    const delivery = pending?.text === text && pending.kind === kind && pending.slug === slug
-      && JSON.stringify(pending.readyFor ?? null) === JSON.stringify(readyFor)
-      ? pending : { id: newDeliveryId(), slug, kind, text, readyFor };
+    const sameNotice = pending?.text === text && pending.kind === kind && pending.slug === slug
+      && JSON.stringify(pending.readyFor ?? null) === JSON.stringify(readyFor);
+    const delivery = { id: sameNotice ? pending.id : newDeliveryId(), slug, kind, text, owner, readyFor };
     state.deliveries[key] = delivery;
     await checkpoint();
     if (await post(key, delivery)) state.notices[key] = text;

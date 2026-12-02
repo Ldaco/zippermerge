@@ -901,6 +901,18 @@ function prOwner(pr, wtItems, sessions) {
   return null;
 }
 
+async function publicationPr(number) {
+  // The board snapshot and worktree scan both cache assignments. Read only
+  // the inputs to prOwner here, without starting another GitHub request.
+  const [sessions, worktrees] = await Promise.all([buildSessions(), listWorktrees()]);
+  if (sessions.some((session) => session.error)) return null;
+  const pr = prState.items.find((item) => String(item.number) === number);
+  if (!pr || !prState.fetchedAt || prState.inventoryError) return null;
+  const wtItems = worktrees.filter(({ branch }) => branch === pr.headRef)
+    .map(({ branch, path }) => ({ branch, owner: inferOwner(baseName(path), sessions) }));
+  return { ...pr, owner: prOwner(pr, wtItems, sessions) };
+}
+
 function buildPrs(sessions, wtItems, nowMs) {
   return {
     fetchedAt: prState.fetchedAt,
@@ -1897,6 +1909,9 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, 'text/html; charset=utf-8', html);
     }
     if (pathname === '/api/board') {
+      if (url.searchParams.has('publication')) {
+        return jsonReply(res, 200, { pr: await publicationPr(url.searchParams.get('publication')) });
+      }
       // Cold start: answer from the persisted snapshot until the first fresh build completes.
       if (!freshBuilt && staleBoard) {
         startFreshBuild();

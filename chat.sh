@@ -661,9 +661,9 @@ case $cmd in
 
   coordinator-checkpoint)
     # Publish coordinator state under the same gate as the final ID check.
-    [[ $# -eq 1 && "$1" =~ ^coordinator-tick\.json\.[0-9a-f-]{36}\.tmp$ ]] || die "invalid coordinator checkpoint"
+    [[ $# -eq 2 && "$1" =~ ^coordinator-tick\.json\.[0-9a-f-]{36}\.tmp$ ]] || die "invalid coordinator checkpoint"
     lock_gate log-publication
-    mv -f -- "$D/state/$1" "$D/state/coordinator-tick.json"
+    node "$HERE/bin/coordinator-checkpoint.mjs" "$D/state/coordinator-tick.json" "$D/state/$1" "$2"
     ;;
 
   reply)

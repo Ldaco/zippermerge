@@ -20,13 +20,13 @@ export function summarizeCi(runs, commitStatus = 'none') {
   return c;
 }
 
-export function ciBlocker(checks) {
+export function ciBlocker(checks, { blockUnknown = true } = {}) {
   if (!checks) return null;
   if (Number(checks.failure) > 0 || checks.conclusion === 'failure') {
     const text = Number(checks.failure) > 0 ? `CI failing (${checks.failure})` : 'CI failing (commit status)';
     return { state: 'failure', text };
   }
-  if (checks.conclusion === 'unknown') return { state: 'unknown', text: 'CI checks unknown' };
+  if (blockUnknown && checks.conclusion === 'unknown') return { state: 'unknown', text: 'CI checks unknown' };
   if (Number(checks.pending) > 0 || checks.conclusion === 'pending') return { state: 'pending', text: 'CI still running' };
   return null;
 }

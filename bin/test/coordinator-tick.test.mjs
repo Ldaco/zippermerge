@@ -571,22 +571,31 @@ test('a successful delayed publication stays unread after the reader sees a newe
   assert.match(chat('new', 'agent'), /NOTHING NEW/);
 });
 
-test('an old publisher completing after recovery starts shares the retry delivery ID', (t) => {
-  const { replay, chat, posts, root } = scratchBoard(t);
-  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
-  const interrupted = replay({ ...input, noticeTime: '2026-12-01T18:00:00Z', interruptBeforeAppend: true });
-  assert.equal(interrupted.status, 72, interrupted.stderr);
-  const lateDelivery = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
-  assert.deepEqual(posts(), []);
+for (const legacy of [false, true]) {
+  test(`an old publisher completing after recovery shares the ${legacy ? 'legacy' : 'current'} delivery ID`, (t) => {
+    const { replay, chat, posts, root } = scratchBoard(t);
+    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+    const interrupted = replay({ ...input, noticeTime: '2026-12-01T18:00:00Z', interruptBeforeAppend: true });
+    assert.equal(interrupted.status, 72, interrupted.stderr);
+    const lateDelivery = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+    assert.deepEqual(posts(), []);
+    if (legacy) {
+      const stateFile = path.join(root, 'state', 'coordinator-tick.json');
+      const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+      delete state.revision;
+      delete state.deliveries['123'].owner;
+      writeFileSync(stateFile, JSON.stringify(state));
+    }
 
-  // The first publisher resumes after the retry's checkpoint, just before its append.
-  const restarted = replay({ ...input, noticeTime: '2026-12-01T18:02:00Z', lateDelivery });
-  assert.equal(restarted.status, 0, restarted.stderr);
-  const posted = posts().filter((entry) => entry.includes('@agent READY example/repo#123'));
-  assert.equal(posted.length, 1);
-  assert.match(chat('new', 'agent'), /@agent READY example\/repo#123/);
-  assert.match(chat('new', 'agent'), /NOTHING NEW/);
-});
+    // The first publisher resumes after the retry's checkpoint, just before its append.
+    const restarted = replay({ ...input, noticeTime: '2026-12-01T18:02:00Z', lateDelivery });
+    assert.equal(restarted.status, 0, restarted.stderr);
+    const posted = posts().filter((entry) => entry.includes('@agent READY example/repo#123'));
+    assert.equal(posted.length, 1);
+    assert.match(chat('new', 'agent'), /@agent READY example\/repo#123/);
+    assert.match(chat('new', 'agent'), /NOTHING NEW/);
+  });
+}
 
 test('a superseded publisher cannot append READY after recovery announces a landing hold', (t) => {
   const { replay, runChat, posts, root } = scratchBoard(t);
@@ -646,7 +655,7 @@ for (const [label, checks, blocked] of [
   ['pending commit status', { conclusion: 'pending' }, true],
   ['incomplete dashboard enrichment', { conclusion: 'unknown' }, false],
 ]) {
-  test(`publication checks same-head CI for a ${label} after GitHub returned SUCCESS`, (t) => {
+  test(`publication checks same-head CI for ${label} after GitHub returned SUCCESS`, (t) => {
     const { replay, posts } = scratchBoard(t);
     const board = replayBoard([{ number: 123, owner: 'agent', checks: { conclusion: 'success' } }]);
     const input = { board, github: { 'example/repo#123': replayPullRequest() } };
