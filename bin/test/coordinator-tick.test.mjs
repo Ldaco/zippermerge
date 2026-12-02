@@ -29,7 +29,6 @@ function scratchBoard(t) {
       };
     }
     if (replay?.now !== undefined) Date.now = () => replay.now;
-    let boardCalls = 0;
     let headCalls = 0;
     globalThis.fetch = async (url, { method = 'GET' } = {}) => {
       if (String(url) !== 'http://127.0.0.1:4747/api/board') throw new Error('unexpected request');
@@ -44,13 +43,15 @@ function scratchBoard(t) {
         }
         return Response.json(replay.board, { headers: replay.headers });
       }
-      boardCalls++;
-      if (mode === 'board-offline' || (mode === 'board-starting' && boardCalls === 1)) {
+      const startup = path.join(root, 'board-started');
+      const starting = mode === 'board-starting' && !existsSync(startup);
+      if (starting) writeFileSync(startup, '');
+      if (mode === 'board-offline' || starting) {
         throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
       }
       return Response.json({ meta: { stale: mode === 'stale-owner' }, prs: {
         fetchedAt: new Date().toISOString(), rateLimited: mode === 'board-backoff',
-        items: [{ number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false }],
+        items: [{ number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false, sha: 'a'.repeat(40), baseRef: 'main' }],
       } });
     };
     const connection = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
@@ -116,7 +117,7 @@ function scratchBoard(t) {
       const head = 'a'.repeat(40);
       const hasFindings = mode === 'findings' || dependencyError;
       const pullRequest = {
-        state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head,
+        state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head, baseRefName: 'main',
         author: { login: 'agent' }, reviewDecision: null,
         commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
         reviewThreads: connection(mode === 'review' ? [{ isResolved: false }] : []),
@@ -145,6 +146,7 @@ function scratchBoard(t) {
   `);
 
   const log = path.join(root, 'log');
+  const nodeOptions = `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(mock).href}`.trim();
   function posts() {
     try {
       return readdirSync(log).filter((name) => name.endsWith('.md'))
@@ -155,12 +157,13 @@ function scratchBoard(t) {
     }
   }
   function run(mode = '', env = {}) {
-    const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, tick, 'coordinator', '--require-ci'], {
+    const result = spawnSync(process.execPath, [tick, 'coordinator', '--require-ci'], {
       cwd: root, timeout: 20000, encoding: 'utf8', windowsHide: true,
       env: {
         ...process.env, CHAT_DIR: root, ZM_HUMAN: 'human', ZM_PR_REPO: 'example/repo',
         BOARD_URL: 'http://127.0.0.1:4747/api/board', TEST_COORDINATOR_MODE: mode,
         TEST_COORDINATOR_REPLAY: '',
+        NODE_OPTIONS: nodeOptions,
         ZM_COORDINATOR_DRAIN_SCRIPT: '', ZM_COORDINATOR_CPU_CAP: '', ...env,
       },
     });
@@ -173,16 +176,22 @@ function scratchBoard(t) {
     return result;
   }
   const replay = (input) => run('', { TEST_COORDINATOR_REPLAY: JSON.stringify(input) });
-  function runChat(...args) {
+  function runChat(args, input) {
     const result = spawnSync('bash', [chatScript, ...args], {
       cwd: root, encoding: 'utf8', windowsHide: true,
-      env: { ...process.env, CHAT_DIR: root.replaceAll('\\', '/'), ZM_HUMAN: 'human' },
+      env: {
+        ...process.env, CHAT_DIR: root.replaceAll('\\', '/'), ZM_HUMAN: 'human',
+        ...(input && {
+          BOARD_URL: 'http://127.0.0.1:4747/api/board', NODE_OPTIONS: nodeOptions,
+          TEST_COORDINATOR_REPLAY: JSON.stringify(input),
+        }),
+      },
     });
     assert.ifError(result.error);
     return result;
   }
   function chat(...args) {
-    const result = runChat(...args);
+    const result = runChat(args);
     assert.equal(result.status, 0, result.stderr);
     return result.stdout;
   }
@@ -298,15 +307,19 @@ test('an invalid PR repository does not stop an approved local drainer', (t) => 
 // GitHub response envelopes for one tick, with the same state directory on restart.
 const replayNow = Date.parse('2026-12-01T21:00:00Z');
 const reviewLink = 'https://github.com/example/repo/pull/123#pullrequestreview-42';
+const replayHead = '67c48ca4fb0046a15a4661b2a9d0a4ef69070e9a';
 function replayBoard(items = [{ number: 123, owner: 'agent', draft: false }], overrides = {}) {
-  return { meta: { stale: false }, prs: { fetchedAt: new Date(replayNow).toISOString(), items, ...overrides } };
+  return { meta: { stale: false }, prs: {
+    fetchedAt: new Date(replayNow).toISOString(),
+    items: items.map((pr) => ({ baseRef: 'main', sha: replayHead, ...pr })), ...overrides,
+  } };
 }
 
 function replayPullRequest({ findings = false, ...overrides } = {}) {
-  const head = '67c48ca4fb0046a15a4661b2a9d0a4ef69070e9a';
+  const head = replayHead;
   const connection = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
   const pullRequest = {
-    state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head,
+    state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head, baseRefName: 'main',
     author: { login: 'agent' }, reviewDecision: null,
     commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
     reviewThreads: connection([]),
@@ -569,14 +582,19 @@ test('a superseded publisher cannot append READY after recovery announces a land
   const interrupted = replay({ ...input, interruptBeforeAppend: true });
   assert.equal(interrupted.status, 72, interrupted.stderr);
   const oldPost = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
-  writeFileSync(path.join(root, 'state', 'pr-holds.json'), JSON.stringify({ byNumber: { 123: 'wait for release' } }));
+  const holdsFile = path.join(root, 'state', 'pr-holds.json');
+  const hold = JSON.stringify({ byNumber: { 123: 'wait for release' } });
+  writeFileSync(holdsFile, hold);
 
   const restarted = replay(input);
   assert.equal(restarted.status, 0, restarted.stderr);
   assert.match(posts().join('\n'), /@agent NOT READY .*hold: wait for release/);
-  const resumed = runChat(...oldPost);
+  const resumed = runChat(oldPost, input);
   assert.doesNotMatch(posts().join('\n'), /@agent READY/);
   assert.equal(resumed.status, 75, resumed.stderr);
+  writeFileSync(holdsFile, '{}');
+  assert.equal(runChat(oldPost, input).status, 75, 'clearing the hold must not reauthorize a superseded ID');
+  writeFileSync(holdsFile, hold);
   assert.equal(replay(input).status, 0);
   assert.equal(posts().length, 1);
 });

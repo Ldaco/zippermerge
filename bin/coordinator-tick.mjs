@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { cpus } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CHAT_ROOT, HUMAN, PR_REPO } from './config.mjs';
 import { parsePrRateLimitDeadline, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
-import { holdFor } from './pr-holds.mjs';
+import { readLandingHold } from './pr-holds.mjs';
 import { checkPrReadiness, loadPrDependencies, PR_REPO_PATTERN } from './pr-readiness.mjs';
 
 const run = promisify(execFile);
@@ -34,7 +34,7 @@ async function saveState(state) {
   const temporary = `${stateFile}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, JSON.stringify(state), { encoding: 'utf8', flush: true });
-    await rename(temporary, stateFile);
+    await chat('coordinator-checkpoint', path.basename(temporary));
   } finally {
     await rm(temporary, { force: true });
   }
@@ -77,12 +77,22 @@ function forgetNotice(state, key) {
   delete state.deliveries[key];
 }
 
-async function post({ slug, kind, text, id }) {
+function chat(...args) {
   const bash = process.env.ZM_COORDINATOR_BASH || 'bash';
-  await run(bash, [chatScript, 'post', slug, kind, text, '--delivery-id', id], {
+  return run(bash, [chatScript, ...args], {
     env: { ...process.env, CHAT_DIR: CHAT_ROOT.replaceAll('\\', '/') },
     windowsHide: true, timeout: 15000,
   });
+}
+
+async function post(key, { slug, kind, text, id }) {
+  try {
+    await chat('post', slug, kind, text, '--delivery-id', id, '--coordinator-key', key);
+    return true;
+  } catch (error) {
+    if (error.code === 75) return false;
+    throw error;
+  }
 }
 
 function cpuTimes() {
@@ -139,17 +149,6 @@ async function rememberBackoff(state, deadline, checkpoint) {
   }
 }
 
-async function landingHoldFor(pr) {
-  let rules;
-  try {
-    rules = JSON.parse((await readFile(holdsFile, 'utf8')).replace(/^\uFEFF/, ''));
-  } catch (error) {
-    if (error.code === 'ENOENT') return '';
-    throw new Error(`cannot read pr-holds.json: ${error.message}`);
-  }
-  return holdFor(pr, rules);
-}
-
 async function pollPrs(state, notify, ciFlag, checkpoint) {
   if (!PR_REPO_PATTERN.test(PR_REPO)) {
     console.error('coordinator: ZM_PR_REPO must be a GitHub owner/repo');
@@ -199,15 +198,16 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
   const activeNotices = new Set(owned.keys());
   const verifiedReviews = new Set();
   for (const [number, owner] of owned) {
-    const { line, findings } = await checkPrReadiness(PR_REPO, number, {
+    const { ready, line, findings, head, baseRef } = await checkPrReadiness(PR_REPO, number, {
       request, requireCi: Boolean(ciFlag), dependencies,
-      landingHold: (baseRef) => landingHoldFor({ number, owner, baseRef }),
+      landingHold: (baseRef) => readLandingHold(holdsFile, { number, owner, baseRef }),
     });
     const backingOff = state.rateLimitUntil > Date.now();
     // Publish each completed result before starting another PR. A rate limit
     // during later readiness checks still allows verified findings to be sent.
     if ((!backingOff && !dashboardUnavailable) || findings !== null) {
-      await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`);
+      const readyFor = ready ? { number, owner, head, baseRef } : null;
+      await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`, readyFor);
     }
     if (findings !== null) verifiedReviews.add(number);
     for (const { id, login, url, advisory } of findings ?? []) {
@@ -252,18 +252,22 @@ async function tick(args) {
     pendingCheckpoint = pendingCheckpoint.catch(() => {}).then(() => saveState(state));
     return pendingCheckpoint;
   };
-  const notify = async (key, kind, text) => {
+  const notify = async (key, kind, text, readyFor = null) => {
+    const pending = state.deliveries[key];
     if (state.notices[key] === text) {
-      delete state.deliveries[key];
+      if (pending) {
+        delete state.deliveries[key];
+        await checkpoint();
+      }
       return;
     }
-    const pending = state.deliveries[key];
     const delivery = pending?.text === text && pending.kind === kind && pending.slug === slug
-      ? pending : { id: newDeliveryId(), slug, kind, text };
+      && JSON.stringify(pending.readyFor ?? null) === JSON.stringify(readyFor)
+      ? pending : { id: newDeliveryId(), slug, kind, text, readyFor };
     state.deliveries[key] = delivery;
     await checkpoint();
-    await post(delivery);
-    state.notices[key] = text;
+    if (await post(key, delivery)) state.notices[key] = text;
+    else console.log(`coordinator: skipped notice ${key} because it is no longer current`);
     delete state.deliveries[key];
     await checkpoint();
   };

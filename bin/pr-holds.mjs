@@ -1,3 +1,16 @@
+import { readFile } from 'node:fs/promises';
+
+export async function readLandingHold(file, pr) {
+  let rules;
+  try {
+    rules = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+  } catch (error) {
+    if (error.code === 'ENOENT') return '';
+    throw new Error(`cannot read pr-holds.json: ${error.message}`);
+  }
+  return holdFor(pr, rules);
+}
+
 // Rules from state/pr-holds.json. Explicit PR holds take priority over
 // exceptions to the owner rule, which only applies to non-main targets.
 export function holdFor(pr, rules) {

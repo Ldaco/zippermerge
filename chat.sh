@@ -402,7 +402,9 @@ ensure_dirs() {
 }
 
 publish_delivery() (
-  local slug=$1 kind=$2 body=$3 nonce=$4 extra=$5 file="" candidate s at tmp
+  local slug=$1 kind=$2 body=$3 delivery=$4 extra=$5 key=$6 file="" candidate s at tmp nonce
+  [[ "$delivery" =~ ^([0-9]{8}T[0-9]{6}Z-)?([0-9]{1,39})$ ]] || die "invalid log delivery ID"
+  nonce=${BASH_REMATCH[2]}
   # Keep the ID check and append together, including when an older publisher
   # survives a restart. Readers and archival also take this gate.
   lock_gate log-publication
@@ -429,6 +431,8 @@ at: $at${extra}
 $body" > "$tmp" || die "could not write prepared log entry"
   if [ -f "$file" ]; then
     cmp -s -- "$tmp" "$file" || die "could not publish log delivery ${file##*/}"
+  elif [ -n "$key" ]; then
+    CHAT_DIR="$D" node "$HERE/bin/coordinator-publication.mjs" "$key" "$delivery" "$tmp" "$file" || return "$?"
   else
     # Link the completed record into the log without overwriting another entry.
     ln -- "$tmp" "$file" || die "could not publish log delivery ${file##*/}"
@@ -436,15 +440,14 @@ $body" > "$tmp" || die "could not write prepared log entry"
   echo "POSTED log/${file##*/}"
 )
 
-do_post() { # slug kind body [re-logfile] [delivery-id]
-  local slug=$1 kind=$2 body=$3 re=${4:-} delivery=${5:-} s f n=0 extra=""
+do_post() { # slug kind body [re-logfile] [delivery-id] [coordinator-key]
+  local slug=$1 kind=$2 body=$3 re=${4:-} delivery=${5:-} key=${6:-} s f n=0 extra=""
   valid_slug "$slug"
   if [ -n "$re" ]; then extra="
 re: $re"; fi
   in_list "$kind" $KINDS || die "kind must be one of: $KINDS"
   if [ -n "$delivery" ]; then
-    [[ "$delivery" =~ ^([0-9]{8}T[0-9]{6}Z-)?([0-9]{1,39})$ ]] || die "invalid log delivery ID"
-    publish_delivery "$slug" "$kind" "$body" "${BASH_REMATCH[2]}" "$extra"
+    publish_delivery "$slug" "$kind" "$body" "$delivery" "$extra" "$key"
     return
   fi
   s=$(stamp)
@@ -648,9 +651,19 @@ case $cmd in
     if [ $# -eq 3 ]; then
       do_post "$1" "$2" "$3"
     else
-      [[ $# -eq 5 && "$4" = --delivery-id && -n "$5" ]] || die "expected --delivery-id <id>"
-      do_post "$1" "$2" "$3" '' "$5"
+      [[ ( $# -eq 5 || $# -eq 7 ) && "$4" = --delivery-id && -n "$5" ]] || die "expected --delivery-id <id>"
+      if [ $# -eq 7 ]; then
+        [[ "$6" = --coordinator-key && -n "$7" ]] || die "expected --coordinator-key <key>"
+      fi
+      do_post "$1" "$2" "$3" '' "$5" "${7:-}"
     fi
+    ;;
+
+  coordinator-checkpoint)
+    # Publish coordinator state under the same gate as the final ID check.
+    [[ $# -eq 1 && "$1" =~ ^coordinator-tick\.json\.[0-9a-f-]{36}\.tmp$ ]] || die "invalid coordinator checkpoint"
+    lock_gate log-publication
+    mv -f -- "$D/state/$1" "$D/state/coordinator-tick.json"
     ;;
 
   reply)

@@ -243,7 +243,10 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
     const hold = await landingHold?.(evidence.pr.baseRefName);
     if (hold) blockers.push(errorReason(hold));
     if (!blockers.length) {
-      return { ready: true, line: `READY ${ref} head=${evidence.head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`, findings };
+      return {
+        ready: true, head: evidence.head, baseRef: evidence.pr.baseRefName,
+        line: `READY ${ref} head=${evidence.head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`, findings,
+      };
     }
   } catch (error) {
     if (error instanceof PrHeadChangedError) findings = null;
