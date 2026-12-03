@@ -13,6 +13,7 @@ function record(file, symbol, line = null) {
 }
 
 const chat = (symbol, line) => record('chat.sh', symbol, line);
+const dashboard = (symbol) => record('dashboard/index.html', symbol);
 const workspace = (symbol) => record('dashboard/views/workspace.html', symbol);
 const server = (symbol, line) => record('dashboard/server.mjs', symbol, line);
 
@@ -26,7 +27,16 @@ const expected = new Map([
   [21, [chat('break'), chat('unlock', '376-378')]],
   [24, [record('prompt.md', 'slug-placeholders')]],
   [36, [server('CI_RANK', '805-843'), server('landingRank', '805-843'), server('landingSuggestion', '805-843')]],
+  [52, [dashboard('.tabs')]],
+  [55, [dashboard('--text-3')]],
+  [57, [dashboard('.modal')]],
+  [69, [workspace('.back')]],
+  [91, [dashboard('.bar')]],
+  [94, [workspace('.tbl-th-button')]],
+  [97, [workspace('.top'), workspace('.tbl-th')]],
+  [100, [workspace('.app')]],
   [103, [workspace('addcapped'), workspace('mqqueuerow'), workspace('mqlandedbody')]],
+  [111, [dashboard('.stage')]],
   [119, [chat('new-marker'), chat('new')]],
   [127, [chat('warn_overlaps', '122-138')]],
   [129, [chat('archive')]],
@@ -45,13 +55,30 @@ test('every historical report has exactly one set of expected records', () => {
   assert.deepEqual(reports.map(({ number }) => number).sort(numeric), [...expected.keys()].sort(numeric));
 });
 
+test('replays every standalone marker in issue-fingerprint-history.json', () => {
+  const history = JSON.parse(readFileSync(new URL('issue-fingerprint-history.json', fixtures), 'utf8'));
+  const topics = new Set([114, 116]);
+  assert.ok(history.length > 0);
+  for (const [number, payload] of history) {
+    const [file, group] = payload.split(':');
+    const wanted = topics.has(number) ? [] : group.split('+').map((symbol) => record(file, symbol));
+    const actual = issueRecords(`<!-- zm-fp: ${payload} -->`, new Set());
+    assert.deepEqual(sorted(actual), sorted(wanted), `issue-fingerprint-history.json #${number}: ${payload}`);
+  }
+});
+
 function* variants(body) {
   yield ['original', body];
 
-  // Move the second section to the front, including grouped reports without Where.
+  // Swap two complete sections, preserving any introductory text before them.
   const sections = body.split(/(?=^## )/m);
-  assert.match(sections[0], /^## Summary\n/);
-  yield ['reordered sections', [sections[1], sections[0], ...sections.slice(2)].join('')];
+  const first = sections.findIndex((section) => section.startsWith('## '));
+  if (first >= 0 && first + 1 < sections.length) {
+    const second = sections[first + 1];
+    sections[first + 1] = sections[first];
+    sections[first] = second.trimEnd() + '\n\n';
+    yield ['reordered sections', sections.join('')];
+  }
 
   // Four backticks keep the triple-backtick reproduction in #20 inside the copy.
   yield ['fenced copy', [
@@ -62,6 +89,8 @@ function* variants(body) {
     '',
     body,
   ].join('\n')];
+  const indented = body.split('\n').map((line) => '    ' + line).join('\n');
+  yield ['indented copy', indented + '\n\n' + body];
   yield ['HTML comment', [
     '<!-- Archived example',
     '## Where',
@@ -84,6 +113,7 @@ for (const { number, body } of reports) {
   test(`historical location records for #${number}`, () => {
     const wanted = sorted(expected.get(number));
     for (const [label, variant] of variants(body)) {
+      if (label !== 'original') assert.notEqual(variant, body, label);
       assert.deepEqual(sorted(issueRecords(variant)), wanted, label);
     }
   });
@@ -95,6 +125,8 @@ for (const [number, label, before, after] of [
   [36, 'final conjunction', grouped, '(`CI_RANK`, `landingRank`, and `landingSuggestion`)'],
   [36, 'soft-wrapped group', grouped, '(`CI_RANK`,\n `landingRank`,\n `landingSuggestion`)'],
   [127, 'soft-wrapped citation', '`warn_overlaps`, `chat.sh:122-138`', '`warn_overlaps`,\n`chat.sh:122-138`'],
+  [97, 'reordered CSS group', ':.top+.tbl-th:', ':.tbl-th+.top:'],
+  [97, 'repeated CSS component', ':.top+.tbl-th:', ':.top+.tbl-th+.top:'],
 ]) {
   test(`#${number} keeps its records with a different ${label}`, () => {
     const { body } = reports.find((report) => report.number === number);
@@ -130,3 +162,77 @@ test('an editor position and a following prose range cannot form a synthetic ran
   const body = '## Where\n`notify` at `lib/check.mjs:24:8` lines 10–14';
   assert.deepEqual(issueRecords(body), [record('lib/check.mjs', 'notify', '24')]);
 });
+
+const liveCitation = '`notify` at `lib/check.mjs:12`.';
+const liveRecord = record('lib/check.mjs', 'notify', '12');
+
+for (const [label, context, prefix] of [
+  ['four spaces', [], '    '],
+  ['tab', [], '\t'],
+  ['list item', ['- Copied report', ''], '      '],
+  ['blockquote', ['> Copied report', '>'], '>     '],
+  ['list inside blockquote', ['> - Copied report', '>'], '>       '],
+]) {
+  test(`an indented code block contributes no locations (${label})`, () => {
+    const example = [
+      '<!-- zm-fp: examples/copied.mjs:fromExample:copy -->',
+      '`fromExample` at `examples/copied.mjs:42`.',
+      '## Summary',
+    ];
+    const body = ['## Where', '', ...context, ...example.map((line) => prefix + line), '', liveCitation];
+    assert.deepEqual(issueRecords(body.join('\n')), [liveRecord]);
+  });
+}
+
+for (const [label, lines] of [
+  ['indented paragraph continuation', ['`notify` at', '    `lib/check.mjs:12`.']],
+  ['tabbed paragraph continuation', ['`notify` at', '\t`lib/check.mjs:12`.']],
+  ['comment opener before a soft wrap in code', ['The literal `<!-- starts', 'here`. ' + liveCitation]],
+  ['comment opener after a soft wrap in code', ['The literal `starts', 'with <!-- here`. ' + liveCitation]],
+  ['shorter backticks inside a multiline code span', [
+    'The example ``names `examples/copied.mjs:bogus`',
+    'and <!-- literally``. ' + liveCitation,
+  ]],
+  ['longer backticks inside a multiline code span', [
+    'The example `contains ``double backticks``',
+    'and <!-- literally`. ' + liveCitation,
+  ]],
+  ['backticks inside a soft-wrapped inline comment', [
+    '`notify` <!-- ``copied sample',
+    '`examples/copied.mjs:bogus` --> at `lib/check.mjs:12`.',
+  ]],
+]) {
+  test(`Where retains its citation with ${label}`, () => {
+    assert.deepEqual(issueRecords(['## Where', ...lines].join('\n')), [liveRecord]);
+  });
+}
+
+for (const [label, body, paths, wanted] of [
+  ['tracked bare file', '## Where\n`Makefile` (`verify`)', ['Makefile'], [record('Makefile', 'verify')]],
+  ['untracked bare file', '## Where\n`Makefile` (`verify`)', [], []],
+  ['tracked compact citation', '## Where\n`Makefile:verify:7`', ['Makefile'], [record('Makefile', 'verify', '7')]],
+  ['untracked compact citation', '## Where\n`Makefile:verify:7`', [], []],
+  ['relative path', '## Where\n`./Makefile:7` (`verify`)', [], [record('Makefile', 'verify', '7')]],
+  ['qualified path', '## Where\n`pkg/Makefile:7` (`verify`)', [], [record('pkg/Makefile', 'verify', '7')]],
+  ['tracked marker', '<!-- zm-fp: Makefile:verify:recipe -->', ['Makefile'], [record('Makefile', 'verify')]],
+  ['untracked marker', '<!-- zm-fp: Makefile:verify:recipe -->', [], []],
+  ['tracked filename in symbol position', '## Where\n`chat.sh:7`, `Makefile`', ['Makefile'], []],
+  ['tracked filename as Summary subject', '## Summary\n`Makefile` changed.\n\n## Where\n`chat.sh:7`', ['Makefile'], []],
+]) {
+  test(`extensionless location evidence with a ${label}`, () => {
+    assert.deepEqual(issueRecords(body, new Set(paths)), wanted);
+  });
+}
+
+for (const [components, symbols] of [
+  ['.tabs+--text-3+onKey', ['.tabs', '--text-3', 'onKey']],
+  ['#panel+[aria-expanded]', ['#panel', '[aria-expanded]']],
+  ['+.tabs', []],
+  ['.tabs++--text-3', []],
+  ['.tabs+', []],
+]) {
+  test(`fingerprint group components ${components}`, () => {
+    const body = `<!-- zm-fp: dashboard/index.html:${components}:detail -->`;
+    assert.deepEqual(sorted(issueRecords(body)), sorted(symbols.map(dashboard)));
+  });
+}
