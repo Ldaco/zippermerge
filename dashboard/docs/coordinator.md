@@ -16,6 +16,10 @@ The dashboard polls the open PR inventory every four minutes, independently of t
 
 Board readers pin the selected log records under the publication lock and release it before copying or printing record contents. A paused reader leaves the coordinator free to persist a backoff deadline. The reader advances its marker after the output completes.
 
+The dashboard reads landing holds after scanning ownership. The publisher rereads the hold file under the publication lock before appending and checks each PR against the returned snapshot. A grouped nudge also carries the head, review revision, review decision and unanswered-thread count for every PR. If the review revision changes, the group defers and the dashboard discards its cached READY.
+
+Finding notices carry the review ID and the revision on which the coordinator found it active. A changed revision defers the pending link until a new scan verifies the finding. On a volume without hard links, the publisher moves the completed record into the log on the same filesystem with overwrite protection. A retry checks existing receipts in both the live log and the archive.
+
 Keyed notices inherit the same file permissions and default ACL as ordinary posts. If an open PR has competing claimants, the dashboard withholds landing and ready status and the coordinator retains its delivery history. Restoring the same owner, head and review does not repeat the verdict or review link. Before appending a grouped nudge, the publisher verifies every PR's owner, head, base, hold and CI against one dashboard response under the publication lock. If the note is withheld, the cache preserves each PR's newly observed blockers and marks any proposed READY in that group unverified. Its delivery receipt advances only after a successful post.
 
 When GitHub denies access to a PR or dependency, the tick reports the denied lookup, checks the remaining dependencies and PRs, and exits nonzero. A rate-limit response sets the shared backoff deadline.

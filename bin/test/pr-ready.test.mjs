@@ -343,6 +343,20 @@ test('fails closed if the head changes while loading another page', async (t) =>
   assert.match(lines[0], /PR head changed/);
 });
 
+test('a single-page review revision is required for readiness and clearance', async (t) => {
+  const finding = review({ id: 'finding', body: 'Verdict: findings', url: 'https://github.com/acme/widgets/pull/123#pullrequestreview-1' });
+  const approval = review({ id: 'approval', state: 'APPROVED', submittedAt: '2026-01-01T00:01:00Z' });
+  for (const updatedAt of [undefined, 'invalid', '123']) {
+    const pr = pullRequest({ updatedAt, reviews: connection([finding, approval]) });
+    const cli = await run(t, { fixture: () => response(pr) });
+    assert.equal(cli.code, 1, cli.lines[0]);
+    assert.match(cli.lines[0], /^NOT READY .*review revision/i);
+    const result = await checkPrReadiness(REPO, '123', { dependencies: { byPr: new Map() }, request: () => response(pr) });
+    assert.equal(result.findings, null);
+    assert.deepEqual(result.reviewClearances, []);
+  }
+});
+
 for (const field of ['reviews', 'reviewThreads']) {
   test(`paginated review revision must match before granting CLI readiness or clearance for ${field}`, async (t) => {
     const finding = review({ id: 'finding', body: 'Verdict: findings', url: 'https://github.com/acme/widgets/pull/123#pullrequestreview-1' });

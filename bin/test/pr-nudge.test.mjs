@@ -103,6 +103,21 @@ cp.execFile = (cmd, args, opts, cb) => {
       reviewDecision: ownership.reviews?.[pr.number] ?? prs.nodes[0].reviewDecision,
       ...ownership.threadSnapshots?.[pr.number],
     }));
+    if (ownership.reviewInventoryFault) {
+      const next = args.includes('endCursor=inventory-next');
+      if (ownership.reviewInventoryFault === 'thread-only') {
+        if (args.includes('number=7')) return cb(new Error('gh failed'), '', 'connection reset');
+        prs.nodes[0].reviewThreads = { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'thread-seven' } };
+      } else if (!next) {
+        prs.nodes = [prs.nodes[0]];
+        prs.pageInfo = { hasNextPage: true, endCursor: 'inventory-next' };
+      } else if (ownership.reviewInventoryFault === 'duplicate') {
+        prs.nodes = [{ ...prs.nodes[0], reviewDecision: 'CHANGES_REQUESTED' }, prs.nodes[1]];
+      } else {
+        prs.nodes = [prs.nodes[1]];
+        prs.pageInfo = { hasNextPage: true, endCursor: 'inventory-next' };
+      }
+    }
     return cb(null, JSON.stringify(data), '');
   }
   if (mode === 'early-limit') {
@@ -161,7 +176,7 @@ function fixture(t, separateCode = false) {
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(bin, { recursive: true });
   for (const file of ['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'config.mjs',
-    'coordinator-publication.mjs', 'pr-readiness.mjs', 'pr-assignment.mjs']) {
+    'coordinator-publication.mjs', 'publish-log-record.mjs', 'pr-readiness.mjs', 'pr-assignment.mjs']) {
     copyFileSync(new URL(`../${file}`, import.meta.url), path.join(bin, file));
   }
   const init = spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' });
@@ -343,6 +358,16 @@ test('grouped READY requires head-bound review revisions from the initial thread
     assert.equal(readState().posted.alice, undefined);
   }
 });
+
+for (const [fault, expected] of [['duplicate', [false, false]], ['repeated-cursor', [false, false]], ['thread-only', [false, true]]]) {
+  test('nudge review inventory isolates a ' + fault + ' failure', (t) => {
+    const { run, readState } = fixture(t);
+    const board = [7, 8].map((number) => ({ number, owner: 'alice' }));
+    run('ownership', JSON.stringify({ board, reviewInventoryFault: fault }), 'board-head', 'main');
+    assert.deepEqual(readState().rows.map((r) => r.ready), expected);
+    for (const row of readState().rows.filter((r) => !r.ready)) assert.ok(row.blockers.includes('review threads unknown'));
+  });
+}
 
 test('nudge withholds readiness and posting when landing hold rules are malformed', (t) => {
   const { state, run, readState } = fixture(t);

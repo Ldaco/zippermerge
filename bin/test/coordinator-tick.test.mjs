@@ -30,6 +30,12 @@ function scratchBoard(t) {
     const root = process.env.CHAT_DIR;
     const replay = JSON.parse(process.env.TEST_COORDINATOR_REPLAY || 'null');
     const publisher = process.argv[1]?.endsWith('coordinator-publication.mjs');
+    if (publisher && replay?.holdsAfterLinkFailure) {
+      fsp.link = async () => {
+        writeFileSync(path.join(root, 'state', 'pr-holds.json'), replay.holdsAfterLinkFailure);
+        throw Object.assign(new Error('unsupported hard links'), { code: 'ENOTSUP' });
+      };
+    }
     const scheduler = process.argv[1]?.endsWith('coordinator-tick.mjs');
     const fault = replay?.readFault;
     if (fault && (publisher || scheduler)) {
@@ -38,7 +44,7 @@ function scratchBoard(t) {
         module[method] = function(file, ...args) {
           const name = typeof file === 'string' ? path.basename(file) : '';
           const folder = typeof file === 'string' ? path.basename(path.dirname(file)) : '';
-          if ((publisher && (fault === name || (fault === 'prepared record' && name.startsWith('.post.'))))
+          if ((publisher && (fault === name || (fault === 'prepared record' && folder.startsWith('.post.'))))
             || (scheduler && method === 'readdir' && fault === name + ' listing')
             || (scheduler && folder + ' receipt' === fault && name.endsWith('.md'))) {
             throw Object.assign(new Error('injected I/O error: ' + fault), { code: 'EIO' });
@@ -156,6 +162,10 @@ function scratchBoard(t) {
         githubCalls.set(key, index + 1);
         const reply = Array.isArray(fixture) ? fixture[index] : fixture;
         if (!reply) throw new Error('unexpected GitHub request for ' + key);
+        if (reply.advanceClockMs) {
+          replay.now += reply.advanceClockMs;
+          process.env.TEST_COORDINATOR_REPLAY = JSON.stringify(replay);
+        }
         if (reply.interrupt) process.exit(70);
         if (replay.publishDuringCheck) {
           const late = childProcess.spawnSync(process.env.ZM_COORDINATOR_BASH || 'bash', replay.publishDuringCheck, {
@@ -401,38 +411,71 @@ function replayPullRequest({ findings = false, ...overrides } = {}) {
   return { body: { data: { repository: { pullRequest } } } };
 }
 
-for (const remainsActive of [false, true]) {
-  test(`finding notice revision defers a paused link and rechecks its ${remainsActive ? 'active' : 'dismissed'} review ID`, (t) => {
-    const { root, replay, runChat, posts } = scratchBoard(t);
-    const key = 'example/repo#123';
-    const input = { board: replayBoard(), github: { [key]: replayPullRequest({ findings: true }) }, now: replayNow };
-    assert.equal(replay({ ...input, interruptBeforeKey: '123:review-42' }).status, 72);
-    const post = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
-    const updatedAt = '2026-12-01T21:00:01Z';
-    const board = replayBoard([{ number: 123, owner: 'agent', updatedAt }]);
-    const updated = replayPullRequest({ findings: true, updatedAt });
-    const reviews = updated.body.data.repository.pullRequest.reviews.nodes;
-    if (!remainsActive) reviews[0].state = 'DISMISSED';
-    reviews.push({ ...reviews[0], id: 'other-approval', state: 'APPROVED', body: 'Verified.', author: { login: 'another-reviewer' } });
-    const next = { board, github: { [key]: updated }, now: replayNow + 1000 };
-    for (const context of [next, { ...input, now: replayNow + 60000 }]) {
-      const delayed = runChat(post, context);
-      assert.equal(delayed.status, 75, delayed.stderr);
-      assert.ok(!posts().some((p) => p.includes(reviewLink)));
-    }
-    const recovered = replay(next);
-    assert.equal(recovered.status, 0, recovered.stderr);
-    assert.equal(posts().filter((p) => p.includes(reviewLink)).length, remainsActive ? 1 : 0);
-  });
-}
+test('finding notice revision defers a paused link and rechecks each active ID after dismissal', (t) => {
+  const { root, replay, runChat, posts } = scratchBoard(t);
+  const key = 'example/repo#123';
+  const input = { board: replayBoard(), github: { [key]: replayPullRequest({ findings: true }) }, now: replayNow };
+  assert.equal(replay({ ...input, interruptBeforeKey: '123:review-42' }).status, 72);
+  const post = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+  const updatedAt = '2026-12-01T21:00:01Z';
+  const board = replayBoard([{ number: 123, owner: 'agent', updatedAt }]);
+  const updated = replayPullRequest({ findings: true, updatedAt });
+  const reviews = updated.body.data.repository.pullRequest.reviews.nodes;
+  const activeLink = reviewLink.replace('-42', '-43');
+  reviews.push({ ...reviews[0], id: 'review-43', url: activeLink, author: { login: 'active-reviewer' } });
+  reviews[0].state = 'DISMISSED';
+  reviews.push({ ...reviews[0], id: 'other-approval', state: 'APPROVED', body: 'Verified.', author: { login: 'another-reviewer' } });
+  const next = { board, github: { [key]: updated }, now: replayNow + 1000 };
+  for (const context of [next, { ...input, now: replayNow + 60000 }]) {
+    const delayed = runChat(post, context);
+    assert.equal(delayed.status, 75, delayed.stderr);
+    assert.ok(!posts().some((p) => p.includes(reviewLink)));
+  }
+  const recovered = replay(next);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.ok(!posts().some((p) => p.includes(reviewLink)));
+  assert.equal(posts().filter((p) => p.includes(activeLink)).length, 1);
+});
 
 test('finding notice revision requires a verified timestamp on the GitHub scan', (t) => {
   const { replay, posts } = scratchBoard(t);
   const reply = replayPullRequest({ findings: true, updatedAt: null });
   const result = replay({ board: replayBoard(), github: { 'example/repo#123': reply } });
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /review revision/i);
   assert.ok(!posts().some((p) => p.includes(reviewLink)));
 });
+
+for (const outcome of ['active', 'dismissed', 'unavailable', 'backoff']) {
+  test(`finding proof after a slow dependency rechecks the ${outcome} review`, (t) => {
+    const { root, replay, posts } = scratchBoard(t);
+    const key = 'example/repo#123';
+    const dep = 'example/dep#1';
+    writeFileSync(path.join(root, 'deps.json'), JSON.stringify({ [key]: [dep] }));
+    const updatedAt = '2026-12-01T21:00:12Z';
+    const board = replayBoard([{ number: 123, owner: 'agent', updatedAt }]);
+    const initial = replayPullRequest({ findings: true });
+    const latest = replayPullRequest({ findings: true, updatedAt });
+    if (outcome === 'dismissed') latest.body.data.repository.pullRequest.reviews.nodes[0].state = 'DISMISSED';
+    const slow = { advanceClockMs: 12000, body: { data: { repository: { pullRequest: { merged: true } } } } };
+    const github = {
+      [key]: [initial, outcome === 'unavailable' ? { status: 503 } : latest],
+      [dep]: outcome === 'backoff' ? { advanceClockMs: 12000, status: 429, headers: 'Retry-After: 1200\r\n' } : slow,
+    };
+    const result = replay({ board, github, now: replayNow });
+    assert.equal(result.status, outcome === 'unavailable' ? 1 : 0, result.stderr);
+    const calls = () => readFileSync(path.join(root, 'gh-calls'), 'utf8').trim().split('\n');
+    assert.deepEqual(calls(), outcome === 'backoff' ? [key, dep] : [key, dep, key]);
+    assert.equal(posts().filter((p) => p.includes(reviewLink)).length, outcome === 'active' ? 1 : 0);
+    if (outcome === 'backoff') assert.match(posts().join('\n'), /paused after a GitHub rate limit/);
+    if (outcome === 'active') {
+      const next = replay({ board, github: { [key]: latest, [dep]: slow }, now: replayNow + 60000 });
+      assert.equal(next.status, 0, next.stderr);
+      assert.deepEqual(calls(), [key, dep, key, key, dep], 'a delivered finding needs no publication refresh');
+      assert.equal(posts().filter((p) => p.includes(reviewLink)).length, 1);
+    }
+  });
+}
 
 test('final review proof rejects a paused READY after its review revision changes or its proof expires', (t) => {
   const { root, replay, runChat, posts } = scratchBoard(t);
@@ -616,7 +659,7 @@ test('the publication snapshot defers an uncertain claim even when a cached slug
 });
 
 test('a grouped owner nudge checks every row at the board append', (t) => {
-  const { runChat, posts } = scratchBoard(t);
+  const { root, runChat, posts } = scratchBoard(t);
   const item = { owner: 'alpha', ownershipState: 'assigned' };
   const rows = [123, 124].map((number) => ({ number, owner: 'alpha', head: replayHead, draft: false,
     baseRef: 'main', hold: '', ci: 'success', ciBlocker: null, ready: true,
@@ -631,6 +674,12 @@ test('a grouped owner nudge checks every row at the board append', (t) => {
   }
   assert.deepEqual(posts(), []);
   const board = replayBoard([{ ...item, number: 123 }, { ...item, number: 124 }]);
+  for (const rules of ['{"byNumber":{"124":"pause second PR"}}', '{']) {
+    const attempt = runChat(args, { board, holdsAfterSnapshot: rules }, JSON.stringify(rows));
+    assert.equal(attempt.status, 75, attempt.stderr);
+    assert.deepEqual(posts(), []);
+    writeFileSync(path.join(root, 'state', 'pr-holds.json'), '{}');
+  }
   const confirmed = runChat(args, { board }, JSON.stringify(rows));
   assert.equal(confirmed.status, 0, confirmed.stderr);
   assert.equal(posts().length, 1);
@@ -1080,11 +1129,13 @@ test('the locked publisher checks holds again after receiving the dashboard snap
   assert.equal(replay({ ...input, interruptBeforeAppend: true }).status, 72);
   const args = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
   const holds = path.join(root, 'state', 'pr-holds.json');
-  for (const [rules, expected] of [
-    ['{"byNumber":{"123":"new freeze"}}', 75], ['{', 75], ['{"byNumber":{"456":"other"}}', 0],
+  for (const [timing, rules, expected] of [
+    ['holdsAfterSnapshot', '{"byNumber":{"123":"new freeze"}}', 75], ['holdsAfterSnapshot', '{', 75],
+    ['holdsAfterLinkFailure', '{"byNumber":{"123":"freeze before rename"}}', 75],
+    ['holdsAfterSnapshot', '{"byNumber":{"456":"other"}}', 0],
   ]) {
     writeFileSync(holds, '{}');
-    const attempt = runChat(args, { ...input, holdsAfterSnapshot: rules });
+    const attempt = runChat(args, { ...input, [timing]: rules });
     assert.equal(attempt.status, expected, rules + ': ' + attempt.stderr);
     assert.equal(posts().length, expected === 0 ? 1 : 0);
   }

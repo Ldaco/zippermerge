@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { CHAT_ROOT, HUMAN, MIG_DIR, PR_REPO, REPO, canonicalPath } from '../bin/config.mjs';
 import { openPullRequestPages, PR_RATE_LIMIT_BACKOFF_MS, PR_RATE_LIMIT_HEADER, requestPrApi } from '../bin/github-pr-pages.mjs';
 import { ciBlocker, summarizeCi } from '../bin/pr-ci.mjs';
+import { currentNudgeReview } from '../bin/pr-review-pages.mjs';
 import { explicitPrOwners, parseStatus, prAssignment, readMdNames } from '../bin/pr-assignment.mjs';
 import { holdFor, ownershipBlocker, ownershipState, readHoldRules } from '../bin/pr-holds.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -908,12 +909,11 @@ function prClaimFields(sessions, previous = new Map()) {
 }
 
 async function publicationPrs(numbers) {
-  // Resolve local policy once, then sample every requested head and CI result together.
-  const [sessions, rules] = await Promise.all([
-    buildSessions(), readHoldRules(MQ_HOLDS_FILE).catch(() => null),
-  ]);
+  const sessions = await buildSessions();
   if (!sessions || sessions.some((session) => session.error)) return numbers.map(() => null);
   const owners = explicitPrOwners(prClaimFields(sessions), PR_REPO);
+  // A hold may be written while a status file is being read.
+  const rules = await readHoldRules(MQ_HOLDS_FILE).catch(() => null);
   const now = Date.now();
   return numbers.map((number) => {
     const entry = currentInventoryEntry(Number(number));
@@ -1640,6 +1640,7 @@ async function buildMergeQueue(owners, prs, locks) {
     const uncertain = ownershipBlocker(p.ownershipState) || (holdRules ? '' : 'landing holds unknown');
     const current = Boolean(p.sha && p.baseRef) && r?.headSha === p.sha
       && !uncertain && r.base === p.baseRef && r.draft === draft && cachedHold === hold
+      && (!r.ready || currentNudgeReview(r, p.updatedAt))
       && ownershipState(r) === p.ownershipState && (r.owner ?? null) === p.owner;
     const blockers = current ? [...(r.blockers || [])] : hold ? [hold] : [];
     if (uncertain) blockers.unshift(uncertain);

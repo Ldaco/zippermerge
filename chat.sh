@@ -451,13 +451,14 @@ publish_delivery() (
   # The private directory inherits the log's default ACL. Create its record
   # with the caller's ordinary file permissions before linking it into the log.
   prepared_dir=$(umask 077; mktemp -d "$D/log/.post.XXXXXX") || die "could not prepare log entry"
-  tmp="$prepared_dir/.post.record"
-  trap 'rm -f -- "$tmp"; rmdir -- "$prepared_dir"' EXIT
-  printf '%s\n' "from: $slug
+  tmp="$prepared_dir/${file##*/}"
+  trap 'rmdir -- "$prepared_dir"' EXIT
+  excl_write "$tmp" "from: $slug
 kind: $kind
 at: $at${extra}
 
-$body" > "$tmp" || die "could not write prepared log entry"
+$body" || die "could not write prepared log entry"
+  trap 'rm -f -- "$tmp"; rmdir -- "$prepared_dir"' EXIT
   if [ -n "${receipt_fd:-}" ]; then
     cmp -s -- "$tmp" - <&"$receipt_fd" || die "could not publish log delivery ${file##*/}"
   elif [ "$key" = --nudge ]; then
@@ -465,8 +466,7 @@ $body" > "$tmp" || die "could not write prepared log entry"
   elif [ -n "$key" ]; then
     CHAT_DIR="$D" node "$HERE/bin/coordinator-publication.mjs" "$key" "$delivery" "$tmp" "$file" || return "$?"
   else
-    # Link the completed record into the log without overwriting another entry.
-    ln -- "$tmp" "$file" || die "could not publish log delivery ${file##*/}"
+    node "$HERE/bin/publish-log-record.mjs" "$tmp" "$file" || return "$?"
   fi
   echo "POSTED log/${file##*/}"
 )

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // pr-nudge: per-PR merge readiness for every open PR the dashboard knows about, grouped by owning session.
-// Reads the dashboard's /api/board (PR list, owners, CI), adds GitHub's mergeable_state per PR over REST
-// (one GET per PR, no GraphQL), writes state/pr-nudge.json, and prints a summary.
+// Combines the dashboard's PR owners and CI with GitHub merge state and paginated review threads,
+// writes state/pr-nudge.json, and prints a summary.
 // With --post it also posts one note per session whose blocker list changed (or every 60 min), via chat.sh.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +13,7 @@ import { CHAT_ROOT, PR_REPO } from './config.mjs';
 import { PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { ciBlocker } from './pr-ci.mjs';
 import { holdFor, ownershipBlocker, ownershipState, readHoldRules } from './pr-holds.mjs';
-import { completeReviewThreads, openPrReviewPages } from './pr-review-pages.mjs';
+import { completeReviewThreads, openPrReviewPages, sameReviewRevision } from './pr-review-pages.mjs';
 const CHAT_SCRIPT = fileURLToPath(new URL('../chat.sh', import.meta.url)).replaceAll('\\', '/');
 const STATE_DIR = path.join(CHAT_ROOT, 'state');
 const STATE_FILE = path.join(STATE_DIR, 'pr-nudge.json');
@@ -75,18 +75,28 @@ async function threadInfo() {
       for (const n of nodes) {
         if (n.reviewDecision === undefined) continue;
         try {
-          const threads = await completeReviewThreads(REPO, n.number, n.reviewThreads, requestNudgePrApi);
+          const threads = await completeReviewThreads(REPO, n.number, n.reviewThreads, requestNudgePrApi, n);
+          if (threads.some((thread) => typeof thread.isResolved !== 'boolean')) continue;
           const open = threads.filter((t) => !t.isResolved);
           const unanswered = open.filter((t) => {
+            const count = t.comments?.totalCount;
+            if (!Number.isSafeInteger(count) || count < 1) throw new Error('incomplete thread comment count');
+            if (count === 1) return true;
             const first = t.comments.nodes[0]?.author?.login;
             const last = t.last.nodes[0]?.author?.login;
-            return t.comments.totalCount < 2 || last === first;
+            if (!first || !last) throw new Error('incomplete thread authors');
+            return last === first;
           }).length;
-          map.set(n.number, { unresolved: open.length, unanswered, awaitingResolve: open.length - unanswered, decision: n.reviewDecision || null });
+          map.set(n.number, { head: n.headRefOid, updatedAt: n.updatedAt, decision: n.reviewDecision,
+            unresolved: open.length, unanswered, awaitingResolve: open.length - unanswered });
         } catch { /* this PR's review data stays unknown */ }
       }
     }
-  } catch { /* PRs without a complete entry are classified as unknown */ }
+  } catch {
+    // An incomplete inventory can contradict any earlier PR, including one
+    // already seen on another page. Only thread errors above are per-PR.
+    map.clear();
+  }
   return map;
 }
 
@@ -116,6 +126,7 @@ function classify(p, m, t, hold) {
   if (draft) blockers.push('draft');
   if (ci && !pending) blockers.push(ci.text);
   if (!t) blockers.push('review threads unknown');
+  else if (t.head !== p.sha || !sameReviewRevision(t.updatedAt, p.updatedAt)) blockers.push('review revision differs from the board scan');
   if (t && t.decision === 'CHANGES_REQUESTED') blockers.push('changes requested');
   if (t && t.unanswered > 0) blockers.push(`${t.unanswered} unanswered review thread${t.unanswered > 1 ? 's' : ''}`);
   if (m.ms === 'dirty') blockers.push('merge conflicts with base');
@@ -162,7 +173,10 @@ async function main() {
     const policy = ownershipBlocker(state) || (holdRules ? holdFor({ ...p, baseRef: base }, holdRules) : 'landing holds unknown');
     const k = classify(p, m, t, policy);
     const ci = (p.checks && p.checks.conclusion) || 'none';
-    return { number: p.number, title: String(p.title || '').slice(0, 90), owner: p.owner || null, ownershipState: state, base, head: p.headRef || '', headSha: p.sha || null, ms: m.ms || null, ci, unresolved: t ? t.unresolved : null, open: m.state !== 'closed' && !m.merged, ...k };
+    return { number: p.number, title: String(p.title || '').slice(0, 90), owner: p.owner || null, ownershipState: state,
+      base, head: p.headRef || '', headSha: p.sha || null, ms: m.ms || null, ci, unresolved: t?.unresolved ?? null,
+      reviewUpdatedAt: t && t.head === p.sha && sameReviewRevision(t.updatedAt, p.updatedAt) ? t.updatedAt : null,
+      reviewDecision: t?.decision ?? null, unanswered: t?.unanswered ?? null, open: m.state !== 'closed' && !m.merged, ...k };
   }).filter((r) => r.open);
   const tag = (r) => `#${r.number}->${r.base}${r.ci === 'none' ? ' (no CI)' : ''}${r.humansStep ? ` (${r.humansStep})` : ''}`;
 
@@ -202,6 +216,7 @@ async function main() {
     // Git Bash occasionally fails to fork or hits a file lock; retry once after a short pause.
     const expectedRows = JSON.stringify(list.map((row) => ({
       number: row.number, owner, head: row.headSha, baseRef: row.base, draft: row.draft,
+      reviewUpdatedAt: row.reviewUpdatedAt, reviewDecision: row.reviewDecision, unanswered: row.unanswered,
       hold: row.blockers.find((blocker) => blocker.startsWith('hold: ')) || '',
       ci: row.ci, ciBlocker: ciBlocker(initialChecks.get(row.number))?.text ?? null, ready: Boolean(row.ready),
     })));

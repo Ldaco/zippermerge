@@ -1,10 +1,12 @@
-import { link, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { CHAT_ROOT, PR_REPO } from './config.mjs';
-import { ownershipState } from './pr-holds.mjs';
+import { holdFor, ownershipState, readHoldRules } from './pr-holds.mjs';
 import { ciBlocker } from './pr-ci.mjs';
-import { dependencySnapshot, loadPrDependencies } from './pr-readiness.mjs';
+import { currentNudgeReview, sameReviewRevision } from './pr-review-pages.mjs';
+import { dependencySnapshot, freshReviewProof, loadPrDependencies } from './pr-readiness.mjs';
+import { publishLogRecord } from './publish-log-record.mjs';
 
 const stateDir = path.join(CHAT_ROOT, 'state');
 const boardUrl = process.env.BOARD_URL || `http://127.0.0.1:${process.env.PORT || 4747}/api/board`;
@@ -23,18 +25,23 @@ async function fetchPublicationPrs(numbers) {
   return null;
 }
 
+function currentReviewProof(proof, updatedAt) {
+  return freshReviewProof(proof) && /^[a-f0-9]{64}$/.test(proof.digest) && sameReviewRevision(proof.updatedAt, updatedAt);
+}
+
 function canPublishPr(kind, expected, pr, dependencies, requireCi) {
   if (!expected?.owner || !expected.head) return false;
   if (!pr || ownershipState(pr, pr.ownershipIncomplete) !== 'assigned'
     || String(pr.number) !== String(expected.number) || pr.owner !== expected.owner || pr.sha !== expected.head) return false;
   if (typeof pr.draft !== 'boolean' || pr.draft !== (kind === 'nudge' ? expected.draft : false)) return false;
-  if (kind === 'review') return true;
+  if (kind === 'review') return currentReviewProof(expected.reviewProof, pr.updatedAt);
   if (!expected.baseRef || pr.baseRef !== expected.baseRef) return false;
   if (expected.hold !== undefined && expected.hold !== pr.hold) return false;
   const checks = pr.checks;
   if (kind === 'nudge') {
     const blocker = ciBlocker(checks)?.text ?? null;
     return typeof expected.hold === 'string' && typeof expected.ready === 'boolean'
+      && currentNudgeReview(expected, pr.updatedAt)
       && Boolean(checks?.conclusion) && checks.conclusion === expected.ci && blocker === expected.ciBlocker
       && (!expected.ready || (!pr.draft && !pr.hold && !blocker));
   }
@@ -49,17 +56,24 @@ function canPublishPr(kind, expected, pr, dependencies, requireCi) {
     return expected.ci === null || expected.ci === 'SUCCESS' || expected.ci === 'none';
   }
   if (expected.ready !== true || !Array.isArray(dependencies?.refs) || expected.hold !== '' || pr.hold !== '') return false;
-  const proof = expected.reviewProof;
-  if (!proof || !/^[a-f0-9]{64}$/.test(proof.digest) || !proof.updatedAt || pr.updatedAt !== proof.updatedAt
-    || !Number.isSafeInteger(proof.checkedAt)) return false;
-  const age = Date.now() - proof.checkedAt;
-  if (age < 0 || age > 10000) return false;
+  if (!currentReviewProof(expected.reviewProof, pr.updatedAt)) return false;
   if (!checks || ![checks.checkRuns, checks.commitStatus].every((part) => part === 'success' || part === 'none')) return false;
   return requireCi === false || checks.total > 0 || checks.commitStatus === 'success';
 }
 
-async function canPublishNudge(prepared) {
-  const rows = JSON.parse(readFileSync(0, 'utf8'));
+async function canPublishSnapshot(kind, rows, live, dependencies, requireCi) {
+  if (!live || live.length !== rows.length) return false;
+  // The dashboard response can precede a hold change. Sample the board file
+  // once for the entire delivery, after its remote and local inputs arrive.
+  const rules = await readHoldRules(path.join(stateDir, 'pr-holds.json')).catch(() => null);
+  return rows.every((row, index) => {
+    const pr = live[index];
+    return pr && pr.hold === (rules && holdFor(pr, rules))
+      && canPublishPr(kind, row, pr, dependencies, requireCi);
+  });
+}
+
+async function canPublishNudge(prepared, rows) {
   if (!Array.isArray(rows) || !rows.length) return false;
   const owner = rows[0]?.owner;
   if (typeof owner !== 'string' || !/^[a-z0-9-]+$/.test(owner)) return false;
@@ -68,17 +82,12 @@ async function canPublishNudge(prepared) {
   if (new Set(numbers).size !== rows.length) return false;
   const [record, live] = await Promise.all([readFile(prepared, 'utf8'), fetchPublicationPrs(numbers)]);
   return record.startsWith('from: chat\nkind: note\n') && record.split('\n\n', 2)[1]?.startsWith(`@${owner} `)
-    && live && rows.every((row, index) => canPublishPr('nudge', row, live[index]));
+    && canPublishSnapshot('nudge', rows, live);
 }
 
 // chat.sh holds the publication gate, so the pending ID is fixed while we
 // collect the live PR snapshot. No further reads intervene between decision and append.
-async function publish([key, id, prepared, destination]) {
-  if (key === '--nudge') {
-    if (!await canPublishNudge(prepared)) return false;
-    await link(prepared, destination);
-    return true;
-  }
+async function canPublishDelivery(key, id, prepared) {
   const number = ['queue', 'backoff', 'auth'].includes(key) ? null : key.split(':', 1)[0];
   const [state, record, prs] = await Promise.all([
     readFile(path.join(stateDir, 'coordinator-tick.json'), 'utf8').then(JSON.parse),
@@ -91,15 +100,20 @@ async function publish([key, id, prepared, destination]) {
   if (number !== null) {
     if (delivery.pr?.repo !== PR_REPO || delivery.pr?.number !== number) return false;
     const verdict = key === number;
+    if (!verdict && (!delivery.pr.reviewId || key !== `${number}:${delivery.pr.reviewId}`)) return false;
     const dependencies = verdict ? dependencySnapshot(loadPrDependencies(), PR_REPO, number) : null;
-    if (!canPublishPr(verdict ? 'verdict' : 'review', delivery.pr, prs?.[0], dependencies, delivery.requireCi)) return false;
+    if (!await canPublishSnapshot(verdict ? 'verdict' : 'review', [delivery.pr], prs, dependencies, delivery.requireCi)) return false;
   }
-  await link(prepared, destination);
   return true;
 }
 
 try {
-  if (!await publish(process.argv.slice(2))) process.exitCode = 75;
+  const [key, id, prepared, destination] = process.argv.slice(2);
+  const rows = key === '--nudge' ? JSON.parse(readFileSync(0, 'utf8')) : null;
+  const canAppend = key === '--nudge'
+    ? () => canPublishNudge(prepared, rows)
+    : () => canPublishDelivery(key, id, prepared);
+  if (!await publishLogRecord(prepared, destination, canAppend)) process.exitCode = 75;
 } catch (error) {
   console.error(`coordinator publication: ${error.message}`);
   process.exitCode = 1;

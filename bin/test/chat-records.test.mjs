@@ -431,15 +431,19 @@ test('a failed keyed link cleans its prepared record and preserves unrelated fil
   const log = path.join(chat, 'log');
   const unrelated = path.join(log, '.post.unrelated');
   writeFileSync(unrelated, 'keep this file\n');
-  const bashEnv = path.join(chat, 'fail-link.sh').replaceAll('\\', '/');
-  writeFileSync(bashEnv, [
-    'ln() {',
-    '  [[ ! -e "$3" && "$(tail -n 1 "$2")" == "completed notice" ]] || return 3',
-    '  echo "injected link failure" >&2; return 1',
-    '}',
-  ].join('\n'));
+  const mock = path.join(chat, 'fail-link.mjs');
+  writeFileSync(mock, `
+    import fs from 'node:fs/promises';
+    import { existsSync } from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    fs.link = async (source, dest) => {
+      if (existsSync(dest) || !(await fs.readFile(source, 'utf8')).endsWith('completed notice\\n')) throw new Error('incomplete record');
+      throw Object.assign(new Error('injected link failure'), { code: 'EIO' });
+    };
+    syncBuiltinESMExports();
+  `);
   const failed = spawnSync('bash', [script, 'post', 'writer', 'note', 'completed notice', '--delivery-id', '42'], {
-    env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), BASH_ENV: bashEnv, ZM_HUMAN: 'human' }, encoding: 'utf8',
+    env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), NODE_OPTIONS: '--import=' + pathToFileURL(mock).href, ZM_HUMAN: 'human' }, encoding: 'utf8',
   });
   assert.ifError(failed.error);
   assert.notEqual(failed.status, 0);
@@ -454,35 +458,52 @@ function unsupportedLinks(t, sender, fault = 'ENOTSUP') {
   const id = '71';
   const slug = sender === 'nudge' ? 'chat' : 'writer';
   const body = '@reader board notice';
-  const live = { number: 7, owner: 'reader', sha: 'a'.repeat(40), draft: false, baseRef: 'main', hold: '',
+  const live = { number: 7, owner: 'reader', sha: 'a'.repeat(40), draft: false, baseRef: 'main', hold: '', updatedAt: '2026-01-01T00:00:00Z',
     checks: { conclusion: 'success', checkRuns: 'success', commitStatus: 'none', total: 1 } };
   const evidence = [{ number: 7, owner: 'reader', head: live.sha, draft: false, baseRef: 'main', hold: '',
-    ready: false, ci: 'success', ciBlocker: null }];
+    ready: false, ci: 'success', ciBlocker: null, reviewUpdatedAt: live.updatedAt, reviewDecision: 'APPROVED', unanswered: 0 }];
   const stateDir = path.join(chat, 'state');
   mkdirSync(stateDir);
   writeFileSync(path.join(stateDir, 'coordinator-tick.json'), JSON.stringify({
     deliveries: { queue: { id, slug, kind: 'note', text: body } },
   }));
-  const bashEnv = path.join(chat, 'unsupported-links.sh').replaceAll('\\', '/');
-  writeFileSync(bashEnv, 'ln() { echo "ln: Operation not supported" >&2; return 1; }\n');
   const mock = path.join(chat, 'unsupported-links.mjs');
   writeFileSync(mock, `
+    import cp from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
     import fs from 'node:fs/promises';
     import { syncBuiltinESMExports } from 'node:module';
+    import path from 'node:path';
     const live = JSON.parse(process.env.TEST_LIVE_PR);
     globalThis.fetch = async () => Response.json({ pr: live, prs: [live] });
+    const fault = process.env.TEST_LINK_FAULT;
+    let target;
+    const stat = fs.stat;
+    fs.stat = async (file, ...args) => {
+      const info = await stat(file, ...args);
+      if (fault === 'different device' && target && file === path.dirname(target)) info.dev++;
+      return info;
+    };
     fs.link = async (source, destination) => {
-      const fault = process.env.TEST_LINK_FAULT;
+      target = destination;
       if (fault === 'collision') await fs.writeFile(destination, 'unrelated record', { flag: 'wx' });
       if (fault === 'lost source') await fs.unlink(source);
       throw Object.assign(new Error('injected ' + fault), { code: fault === 'EIO' ? 'EIO' : 'ENOTSUP' });
+    };
+    const execFile = cp.execFile;
+    cp.execFile = (command, args, opts, callback) => {
+      if (command === 'mv' && fault === 'late collision') writeFileSync(target, 'unrelated record', { flag: 'wx' });
+      if (command === 'mv' && fault === 'move EIO') {
+        return queueMicrotask(() => callback(Object.assign(new Error('injected move EIO'), { code: 'EIO' }), '', ''));
+      }
+      return execFile(command, args, opts, callback);
     };
     syncBuiltinESMExports();
   `);
   const args = [script, 'post', slug, 'note', body, '--delivery-id', id];
   if (sender === 'coordinator') args.push('--coordinator-key', 'queue');
   if (sender === 'nudge') args.push('--nudge');
-  const env = { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human', BASH_ENV: bashEnv,
+  const env = { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human',
     TEST_LIVE_PR: JSON.stringify(live), NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(mock).href}`.trim() };
   const post = (injected = fault) => {
     const child = promisify(execFile)('bash', args, { env: { ...env, TEST_LINK_FAULT: injected }, windowsHide: true, timeout: 20000 });
@@ -496,7 +517,9 @@ function unsupportedLinks(t, sender, fault = 'ENOTSUP') {
 for (const sender of ['coordinator', 'nudge', 'keyed']) {
   test(`unsupported hard links publish one complete ${sender} receipt across concurrent retries`, async (t) => {
     const { log, body, post } = unsupportedLinks(t, sender);
-    const [first, second] = await Promise.all([post(), post()]);
+    const attempts = await Promise.allSettled([post(), post()]);
+    for (const attempt of attempts) assert.equal(attempt.status, 'fulfilled', attempt.reason?.stderr ?? attempt.reason?.message);
+    const [first, second] = attempts.map((attempt) => attempt.value);
     assert.equal(first.stdout, second.stdout);
     const name = /^POSTED log\/([^/\r\n]+\.md)$/.exec(first.stdout.trim())?.[1];
     assert.ok(name, first.stdout);
@@ -508,12 +531,12 @@ for (const sender of ['coordinator', 'nudge', 'keyed']) {
   });
 }
 
-for (const fault of ['collision', 'lost source', 'EIO']) {
+for (const fault of ['collision', 'late collision', 'different device', 'lost source', 'EIO', 'move EIO']) {
   test(`unsupported hard link publication handles ${fault} without a partial receipt`, async (t) => {
     const { log, body, post } = unsupportedLinks(t, 'coordinator', fault);
-    await assert.rejects(post());
+    await assert.rejects(post(), fault === 'different device' ? /same-filesystem/ : undefined);
     const entries = readdirSync(log).filter((name) => name !== 'archive');
-    if (fault === 'collision') {
+    if (fault.endsWith('collision')) {
       assert.equal(entries.length, 1);
       assert.equal(readFileSync(path.join(log, entries[0]), 'utf8'), 'unrelated record');
     } else {
@@ -676,12 +699,21 @@ test('concurrent publishers with different clocks append only one record for an 
     'date() {',
     '  if [ "$*" = "-u +%Y%m%dT%H%M%SZ" ]; then printf "%s\\n" "$TEST_STAMP"; else command date "$@"; fi',
     '}',
-    'ln() { sleep 0.25; command ln "$@"; }',
   ].join('\n'));
+  const delayed = path.join(chat, 'delayed-link.mjs');
+  writeFileSync(delayed, `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { setTimeout } from 'node:timers/promises';
+    const link = fs.link;
+    fs.link = async (...args) => { await setTimeout(250); return link(...args); };
+    syncBuiltinESMExports();
+  `);
   const run = promisify(execFile);
   const publish = (stamp) => run('bash', [script, 'post', 'writer', 'note', 'shared notice', '--delivery-id', '123456789'], {
     timeout: 15000, windowsHide: true,
-    env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human', BASH_ENV: bashEnv, TEST_STAMP: stamp },
+    env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human', BASH_ENV: bashEnv, TEST_STAMP: stamp,
+      NODE_OPTIONS: '--import=' + pathToFileURL(delayed).href },
   });
   const [first, second] = await Promise.all([publish('20261201T000000Z'), publish('20261201T000001Z')]);
   assert.equal(first.stdout, second.stdout);

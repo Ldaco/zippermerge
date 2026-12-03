@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { CHAT_ROOT, HUMAN, PR_REPO } from './config.mjs';
 import { githubAuthenticationFailure, parsePrRateLimitDeadline, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { ownershipState, readLandingHold } from './pr-holds.mjs';
-import { checkPrReadiness, dependencySnapshot, loadPrDependencies, PR_REPO_PATTERN, reviewClearanceLookup } from './pr-readiness.mjs';
+import { checkPrReadiness, dependencySnapshot, freshReviewProof, loadPrDependencies, PR_REPO_PATTERN, readPrFindings, reviewClearanceLookup } from './pr-readiness.mjs';
 
 const run = promisify(execFile);
 const chatScript = fileURLToPath(new URL('../chat.sh', import.meta.url)).replaceAll('\\', '/');
@@ -302,11 +302,35 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
       await notify(number, 'note', `@${owner} ${text} https://github.com/${PR_REPO}/pull/${number}`, snapshot, ready ? confirmReview : null);
     }
     if (findings !== null) verifiedReviews.add(number);
+    let latestFindings = checked;
     for (const { id, login, url, advisory } of findings ?? []) {
       const key = `${number}:${id}`;
       activeNotices.add(key);
       const label = advisory ? `Advisory review findings from ${login} (same GitHub login as PR author)` : `Review findings from ${login}`;
-      await notify(key, 'note', `@${owner} ${label} on ${PR_REPO}#${number} ${url}`, snapshot);
+      const finding = { ...snapshot, reviewId: id };
+      await notify(key, 'note', `@${owner} ${label} on ${PR_REPO}#${number} ${url}`, finding, async () => {
+        if (!latestFindings?.findingsProof) return false;
+        // A slow dependency or thread request can consume the original proof's
+        // lifetime. Refresh just the review history, once for adjacent notices.
+        const canRefresh = !authFailure && !dashboardUnavailable && !(state.rateLimitUntil > Date.now());
+        if (canRefresh && !freshReviewProof(latestFindings.findingsProof, 5000)) {
+          const signal = AbortSignal.timeout(5000);
+          try {
+            const fresh = await readPrFindings(PR_REPO, number, {
+              hasReviewClearance: reviewOptions.hasReviewClearance, request: (command) => request(command, { signal }),
+            });
+            if (signal.aborted) throw new Error('publication review check timed out');
+            latestFindings = fresh;
+          } catch (error) {
+            await reportCheckError(number, { authFailure: error.authFailure, permissionDenied: error.permissionDenied, line: error.message });
+            if (!(state.rateLimitUntil > Date.now())) latestFindings = null;
+          }
+        }
+        if (latestFindings?.head !== head || !freshReviewProof(latestFindings.findingsProof)
+          || !latestFindings.findings.some((f) => f.id === id && f.login === login && f.url === url && f.advisory === advisory)) return false;
+        finding.reviewProof = latestFindings.findingsProof;
+        return true;
+      });
     }
     if (dashboardUnavailable) throw new Error('dashboard backoff status is unavailable');
     if (state.rateLimitUntil > Date.now()) {

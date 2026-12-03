@@ -78,6 +78,12 @@ for (const creatorMask of ['022', '077']) {
     const root = path.dirname(chat);
     const helper = path.join(root, 'chat.sh');
     copyFileSync(script, helper);
+    const bin = path.join(root, 'bin');
+    mkdirSync(bin);
+    chmodSync(bin, 0o755);
+    const append = path.join(bin, 'publish-log-record.mjs');
+    copyFileSync(new URL('../publish-log-record.mjs', import.meta.url), append);
+    chmodSync(append, 0o644);
     chmodSync(root, 0o711);
     chmodSync(chat, 0o755);
     chmodSync(helper, 0o644);

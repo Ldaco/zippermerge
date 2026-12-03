@@ -3,6 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { CHAT_ROOT, PR_REPO } from './config.mjs';
 import { connectionPages, queryRepository } from './github-pr-pages.mjs';
+import { sameReviewRevision } from './pr-review-pages.mjs';
 import { prAssignment, readPrOwners } from './pr-assignment.mjs';
 import { ownershipBlocker, readLandingHold } from './pr-holds.mjs';
 
@@ -41,9 +42,10 @@ const READINESS_QUERY = pullRequestQuery(`
 `);
 const THREADS_QUERY = pullRequestQuery(`headRefOid updatedAt reviewThreads(first: 100, after: $endCursor) { ${THREADS} }`, true);
 const REVIEWS_QUERY = pullRequestQuery(`headRefOid updatedAt reviews(first: 100, after: $endCursor) { ${REVIEWS} }`, true);
+const FINDINGS_QUERY = pullRequestQuery(`headRefOid updatedAt reviewDecision author { login } reviews(first: 100) { ${REVIEWS} }`);
 const MERGED_QUERY = pullRequestQuery('merged');
 
-class PrHeadChangedError extends Error {}
+class PrRevisionChangedError extends Error {}
 
 function isPrNumber(value) {
   return /^[1-9][0-9]*$/.test(value) && Number(value) <= 2147483647;
@@ -216,21 +218,31 @@ async function summarizeReviews(reviewPages, head, prAuthor, history) {
   return { bodyReviews, inlineCandidates, changesRequestedBy: [...changesRequestedBy], findings, reviewClearances };
 }
 
-async function readReviewEvidence(repo, number, request, hasReviewClearance, collectReviewProof) {
+export function freshReviewProof(proof, maxAge = 10000) {
+  if (!Number.isSafeInteger(proof?.checkedAt)) return false;
+  const age = Date.now() - proof.checkedAt;
+  return age >= 0 && age <= maxAge;
+}
+
+async function readReviewEvidence(repo, number, request, hasReviewClearance, collectReviewProof, firstQuery = READINESS_QUERY) {
   const fetchPage = (query, cursor) => fetchPullRequest(repo, number, query, cursor, request);
-  const pr = await fetchPage(READINESS_QUERY);
+  const checkedAt = Date.now();
+  const pr = await fetchPage(firstQuery);
   const author = pr.author?.login;
   if (!author) throw new Error('GitHub returned no PR author to verify independent review');
   const head = pr.headRefOid;
   if (!head) throw new Error('GitHub returned no head commit to verify reviews');
 
-  let updatedAt = typeof pr.updatedAt === 'string' && Number.isFinite(Date.parse(pr.updatedAt)) ? pr.updatedAt : null;
-  const digest = collectReviewProof && updatedAt ? createHash('sha256').update(JSON.stringify([head, author, pr.reviewDecision])) : null;
+  const { updatedAt } = pr;
+  if (!sameReviewRevision(updatedAt, updatedAt)) throw new PrRevisionChangedError('GitHub returned an invalid or missing PR review revision');
+  const digest = collectReviewProof ? createHash('sha256').update(JSON.stringify([head, author, pr.reviewDecision])) : null;
   async function* pages(field, query) {
     const connection = connectionPages(pr[field], async (cursor) => {
       const page = await fetchPage(query, cursor);
-      if (page.headRefOid !== head) throw new PrHeadChangedError('PR head changed while reading GitHub data; rerun the check');
-      if (page.updatedAt !== updatedAt) updatedAt = null;
+      if (page.headRefOid !== head) throw new PrRevisionChangedError('PR head changed while reading GitHub data; rerun the check');
+      if (page.updatedAt !== updatedAt) {
+        throw new PrRevisionChangedError('PR review revision changed or is unavailable while reading GitHub data; rerun the check');
+      }
       return page[field];
     });
     for await (const nodes of connection) {
@@ -242,8 +254,16 @@ async function readReviewEvidence(repo, number, request, hasReviewClearance, col
   }
 
   const reviews = await summarizeReviews(pages('reviews', REVIEWS_QUERY), head, author.toLowerCase(), { repo, number, hasReviewClearance });
-  return { pr, head, reviews, threadPages: pages('reviewThreads', THREADS_QUERY),
-    reviewProof: () => digest && updatedAt ? { updatedAt, digest: digest.digest('hex') } : null };
+  // Finding links depend on the completed review history, even if a later CI
+  // or thread request fails. READY additionally covers every thread page.
+  const findingsProof = digest && reviews.findings.length ? { updatedAt, digest: digest.copy().digest('hex'), checkedAt } : null;
+  return { pr, head, reviews, findingsProof, threadPages: pages('reviewThreads', THREADS_QUERY),
+    reviewProof: () => digest ? { updatedAt, digest: digest.digest('hex') } : null };
+}
+
+export async function readPrFindings(repo, number, { request, hasReviewClearance }) {
+  const { head, reviews, findingsProof } = await readReviewEvidence(repo, number, request, hasReviewClearance, true, FINDINGS_QUERY);
+  return { head, findings: reviews.findings, findingsProof };
 }
 
 async function checkReadiness({ pr, head, reviews, threadPages }, requireCi) {
@@ -292,6 +312,7 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
   const ref = `${repo}#${number}`;
   const blockers = dependencies.error ? [dependencies.error] : [];
   let findings = null;
+  let findingsProof = null;
   let reviewClearances = [];
   let head = null;
   let baseRef = null;
@@ -304,6 +325,7 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
     head = evidence.head;
     baseRef = evidence.pr.baseRefName;
     findings = evidence.reviews.findings;
+    findingsProof = evidence.findingsProof;
     reviewClearances = evidence.reviews.reviewClearances;
     const { ci: rollup, realReviews, reasons } = await checkReadiness(evidence, requireCi);
     ci = rollup;
@@ -327,19 +349,20 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
     if (!blockers.length) {
       return {
         ready: true, head, baseRef, ci, hold, reviewProof: evidence.reviewProof(),
-        line: `READY ${ref} head=${evidence.head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`, findings, reviewClearances,
+        line: `READY ${ref} head=${evidence.head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`, findings, findingsProof, reviewClearances,
       };
     }
   } catch (error) {
     authFailure = error?.authFailure ?? null;
     permissionDenied ||= Boolean(error?.permissionDenied);
-    if (error instanceof PrHeadChangedError) {
+    if (error instanceof PrRevisionChangedError) {
       findings = null;
+      findingsProof = null;
       reviewClearances = [];
     }
     blockers.push(errorReason(error));
   }
-  return { ready: false, head, baseRef, ci, hold, authFailure, permissionDenied, line: `NOT READY ${ref} - ${blockers.join('; ')}`, findings, reviewClearances };
+  return { ready: false, head, baseRef, ci, hold, authFailure, permissionDenied, line: `NOT READY ${ref} - ${blockers.join('; ')}`, findings, findingsProof, reviewClearances };
 }
 
 async function cliLandingHold(chatRoot, repo, number, baseRef) {
