@@ -1,14 +1,22 @@
 import { reportTokens } from './issue-report-tokens.mjs';
 
 const identifier = /^[A-Za-z_$][\w$.-]*$/;
-const pathName = /^(?:[\w.-]+\/)*[\w.-]+$/;
+const symbolPattern = String.raw`(?:[A-Za-z_$][\w$.-]*|(?:[.#]|--)[\w-]+)`;
+const symbolName = new RegExp(`^${symbolPattern}$`);
 const range = String.raw`(\d+)(?::\d+)?(?:[ \t]*[-–—][ \t]*L?(\d+)(?::\d+)?)?`;
-const inlineReference = new RegExp(String.raw`^([^:#\s]+)(?::([A-Za-z_$][\w$.-]*))?(?:(?::|#L)[ \t]*${range})?$`);
-const lineNote = new RegExp(String.raw`^[ \t]+(?:near[ \t]+)?lines?[ \t]+${range}(?=$|[\s),.;:])`, 'i');
+const coordinateSeparator = String.raw`(?:\s*,\s*(?:and\s+)?|\s+and\s+)`;
+const coordinates = String.raw`${range}(?:${coordinateSeparator}${range})*`;
+const inlineReference = new RegExp(String.raw`^([^:#\s]+)(?::(${symbolPattern}))?(?:(?::|#L)\s*(${coordinates}))?$`);
+const abbreviation = new RegExp(String.raw`^(?::|#L)?(${coordinates})$`);
+const lineNote = new RegExp(String.raw`^[ \t]+(?:near[ \t]+)?lines?[ \t]+(${coordinates})(?=$|[\s),.;:])`, 'i');
+const coordinateSplit = new RegExp(coordinateSeparator, 'i');
+const bindingPunctuation = /^[,:@–—]$/;
 
 function fileName(path) {
-  if (!pathName.test(path)) return null;
-  return path.replace(/^(?:\.\/)+/, '');
+  // Route groups, dynamic segments and framework prefixes are ordinary path
+  // characters. Keep the path field independent of the symbol-list syntax.
+  const file = path.replace(/^(?:\.\/)+/, '');
+  return /[\s\\:<>`]/.test(file) || file.split('/').some((part) => !part || part === '.' || part === '..') ? null : file;
 }
 
 // Qualified paths identify themselves. For a bare root name the tree can
@@ -21,26 +29,82 @@ function record(file, symbol, line = null) {
   return { file, symbol, line };
 }
 
+function listSeparator(token) {
+  return token?.kind === 'punct' && token.value === ',';
+}
+
+function conjunction(token) {
+  return token?.kind === 'word' && /^and$/i.test(token.value);
+}
+
+// Both coordinate lists and symbol lists use commas and a final conjunction.
+function listAfter(tokens, start, accepts) {
+  const members = [tokens[start]];
+  let end = start;
+  while (end + 1 < tokens.length) {
+    let next = end + 1;
+    if (listSeparator(tokens[next])) next++;
+    if (conjunction(tokens[next])) next++;
+    if (next === end + 1 || !accepts(tokens[next], next)) break;
+    members.push(tokens[next]);
+    end = next;
+  }
+  return { members, end };
+}
+
+const linePosition = new RegExp('^' + range + '$', 'i');
+function linesOf(coordinates) {
+  return coordinates.split(coordinateSplit).map((part) => {
+    const [, first, last] = linePosition.exec(part.trim());
+    return last ? `${first}-${last}` : first;
+  });
+}
+
 // Resolve the optional symbol, line/range and column on each file atom before
 // binding it. A column locates the same issue record as its line.
 function citationTokens({ text, tokens }) {
   const result = [];
+  let previousPath;
+  const parentPaths = [];
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
-    const match = token.kind === 'code' && inlineReference.exec(token.value);
-    const file = match && fileName(match[1]);
+    const short = token.kind === 'code' && abbreviation.exec(token.value);
+    const match = token.kind === 'code' && !short && inlineReference.exec(token.value);
+    const path = short ? previousPath : match?.[1];
+    const file = path && fileName(path);
     if (!file) {
       result.push(token);
+      if (token.kind === 'punct' && token.value === '(') {
+        parentPaths.push(previousPath);
+        previousPath = undefined;
+      } else if (token.kind === 'punct' && token.value === ')') previousPath = parentPaths.pop();
+      else if (!listSeparator(token) && !conjunction(token) &&
+          !(token.kind === 'word' && /^versus$/i.test(token.value))) previousPath = undefined;
       continue;
     }
     const note = lineNote.exec(text.slice(token.end));
-    const [start, last] = match[3] ? match.slice(3) : note?.slice(1) ?? [];
-    const line = last ? `${start}-${last}` : start ?? null;
+    const symbol = match?.[2] ?? null;
+    const positions = short?.[1] ?? match?.[3] ?? note?.[1];
+    const lines = positions ? linesOf(positions) : [];
     const end = token.end + (note?.[0].length ?? 0);
     while (i + 1 < tokens.length && tokens[i + 1].start < end) i++;
-    result.push({ ...token, end, path: match[1], ref: record(file, match[2] ?? null, line) });
+    result.push({ ...token, end, path, ref: record(file, symbol, lines[0]), lines, abbreviated: Boolean(short) });
+    previousPath = lines.length && !symbol ? path : undefined;
   }
-  return result;
+  const grouped = [];
+  for (let i = 0; i < result.length; i++) {
+    const token = result[i];
+    if (token.lines?.length && !token.ref.symbol) {
+      const { members, end } = listAfter(result, i, (t) => t?.abbreviated && t.path === token.path);
+      if (end > i) {
+        grouped.push({ ...token, lines: members.flatMap((t) => t.lines), end: result[end].end });
+        i = end;
+        continue;
+      }
+    }
+    grouped.push(token);
+  }
+  return grouped;
 }
 
 function fingerprintRecords(payload, trackedPaths) {
@@ -53,16 +117,17 @@ function fingerprintRecords(payload, trackedPaths) {
 }
 
 function symbolToken(token, trackedPaths, namedByPreposition = false) {
-  if (token?.kind !== 'code' || !identifier.test(token.value)) return false;
+  if (token?.kind !== 'code' || !symbolName.test(token.value)) return false;
   if (!token.ref) return true;
   if (token.ref.line !== null) return false;
   const tracked = trackedPaths.has(token.ref.file);
   // In "notify at file", the preposition explicitly identifies a plain symbol.
   // A dotted name could itself be a file and needs independent evidence.
-  return tracked === false || (tracked === undefined && namedByPreposition && !token.value.includes('.'));
+  return tracked === false || (tracked === undefined && namedByPreposition &&
+    (token.value.startsWith('.') || !token.value.includes('.')));
 }
 
-function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles) {
+function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCited) {
   const bound = new Map();
   const consumed = new Set();
   const isSymbol = (token, namedByPreposition) => !consumed.has(token) && symbolToken(token, trackedPaths, namedByPreposition);
@@ -74,7 +139,16 @@ function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles) {
     return fileFirst ? [left, right] : [right, left];
   };
   const bind = (file, symbols) => {
-    bound.set(file, symbols.map((s) => record(file.ref.file, s.value, file.ref.line)));
+    // A single range applies to the whole group. Equal-length lists pair in
+    // order. Otherwise the file is known but each symbol's exact line is not.
+    const records = symbols.flatMap((s, index) => {
+      const lines = file.lines;
+      if (symbols.length === 1 && lines.length) return lines.map((line) => record(file.ref.file, s.value, line));
+      const line = lines.length === symbols.length ? lines[index] : lines.length === 1 ? lines[0] : null;
+      return [record(file.ref.file, s.value, line)];
+    });
+    if (file.lines.length) for (const r of records) lineCited.add(r);
+    bound.set(file, records);
     consumed.add(file);
     for (const symbol of symbols) consumed.add(symbol);
   };
@@ -97,29 +171,29 @@ function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles) {
         bind(file, [symbol]);
         continue;
       }
-      const symbols = [symbol];
-      let j = i + 2;
-      while (tokens[j]?.kind === 'punct' && tokens[j].value === ',' && isSymbol(tokens[j + 1])) {
-        symbols.push(tokens[j + 1]);
-        j += 2;
-      }
-      if (tokens[j]?.kind === 'punct' && tokens[j].value === ',') j++;
-      if (tokens[j]?.kind === 'word' && /^and$/i.test(tokens[j].value) && isSymbol(tokens[j + 1])) {
-        symbols.push(tokens[j + 1]);
-        j += 2;
-      }
-      bind(file, tokens[j]?.kind === 'punct' && tokens[j].value === ')' ? symbols : [symbol]);
+      bind(file, listAfter(tokens, i + 1, (t) => isSymbol(t)).members);
     }
 
+    // A member that opens its own binding ends the previous list, as in
+    // "file: first, second @ other-file".
+    const continuesList = (token, index) => {
+      if (!isSymbol(token)) return false;
+      const separator = tokens[index + 1];
+      return !(separator?.kind === 'punct' && bindingPunctuation.test(separator.value) &&
+        separator.value !== ',' && isFile(tokens[index + 2]));
+    };
     // Weaker adjacency applies only to two still-unbound atoms.
     for (let i = 0; i + 1 < tokens.length; i++) {
       const left = tokens[i];
       if (left.kind !== 'code') continue;
       const separator = tokens[i + 1];
-      const right = separator.kind === 'punct' && /^[,:@–—]$/.test(separator.value) ? tokens[i + 2] : separator;
+      const right = separator.kind === 'punct' && bindingPunctuation.test(separator.value) ? tokens[i + 2] : separator;
       if (right?.kind !== 'code') continue;
       const pair = orient(left, right);
-      if (pair) bind(pair[0], [pair[1]]);
+      if (!pair) continue;
+      const [file, symbol] = pair;
+      const start = right === separator ? i + 1 : i + 2;
+      bind(file, file === left ? listAfter(tokens, start, continuesList).members : [symbol]);
     }
   } else {
     // A grouped finding can label a line-backed citation with a bold name.
@@ -136,7 +210,8 @@ function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles) {
     const ref = token.ref;
     if (!ref || consumed.has(token) || (block.section !== 'where' && ref.symbol === null)) return [];
     const evidence = fileEvidence(token.path, trackedPaths);
-    if (evidence === true) return [ref];
+    if (evidence === true) return token.lines.length > 1
+      ? token.lines.map((line) => record(ref.file, ref.symbol, line)) : [ref];
     // An unresolved explicit Where citation can contradict a Summary command,
     // but cannot supply a confirmed file/symbol pair on its own.
     if (evidence === undefined && block.section === 'where' && (ref.line || ref.symbol)) unverifiedFiles.add(ref.file);
@@ -185,6 +260,7 @@ export function issueRecords(body, trackedPaths = new Set()) {
   const where = [];
   const explicit = [];
   const unverifiedFiles = new Set();
+  const lineCited = new Set();
   let summary;
   for (const block of reportTokens(body)) {
     if (block.fingerprint !== undefined) {
@@ -193,7 +269,7 @@ export function issueRecords(body, trackedPaths = new Set()) {
     }
     const tokens = citationTokens(block);
     if (block.section === 'summary' && !summary) summary = summaryEvidence(tokens, trackedPaths);
-    const records = paragraphRecords(block, tokens, trackedPaths, unverifiedFiles);
+    const records = paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCited);
     if (block.section === 'where') where.push(...records);
     else explicit.push(...records.filter((r) => r.symbol));
   }
@@ -201,7 +277,7 @@ export function issueRecords(body, trackedPaths = new Set()) {
   const selected = [...markers];
   if (summary?.command && supportsCommand(summary, markers, where, unverifiedFiles)) selected.push(summary.command);
   if (!markers.length) selected.push(...explicit);
-  selected.push(...where.filter((r) => r.symbol && (!markers.length || r.line !== null)));
+  selected.push(...where.filter((r) => r.symbol && (!markers.length || r.line !== null || lineCited.has(r))));
   if (!selected.length && !unverifiedFiles.size && summary?.subject) {
     const files = new Set(where.map((r) => r.file));
     const [file] = files;

@@ -1,15 +1,47 @@
 import { execFileSync } from 'node:child_process';
 import { issueRecords } from './issue-report.mjs';
 
+const pageSize = 100;
+const maxBodyCharacters = 65_536;
+// The extra code point lets the parser recognize a truncated last line. For
+// comments it distinguishes a complete duplicate notice from a longer message.
+const bodyPrefix = `(.body // "")[:${maxBodyCharacters + 1}]`;
+const issueProjection = `map({number, state, body: ${bodyPrefix}, isPullRequest: has("pull_request")})`;
+const commentProjection = `map(${bodyPrefix} | if length > ${maxBodyCharacters} then null else . end)`;
+// A JSON-escaped supplementary character can occupy 12 bytes. Reserve space
+// for 100 full bodies plus the few fields selected for each record.
+const maxPageBytes = pageSize * (12 * maxBodyCharacters + 1024);
+
 function github(...args) {
   return execFileSync('gh', ['api', ...args], {
-    encoding: 'utf8', timeout: 60_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true,
+    encoding: 'utf8', timeout: 60_000, maxBuffer: maxPageBytes, windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
 
-function list(endpoint) {
-  return JSON.parse(github(endpoint, '--paginate', '--slurp')).flat();
+function* list(endpoint, projection) {
+  const separator = endpoint.includes('?') ? '&' : '?';
+  for (let page = 1; ; page++) {
+    const items = JSON.parse(github(`${endpoint}${separator}per_page=${pageSize}&page=${page}`, '--jq', projection));
+    yield* items;
+    if (items.length < pageSize) return;
+  }
+}
+
+function boundedBody(body) {
+  if (body.length <= maxBodyCharacters) return body;
+  let end = 0;
+  let count = 0;
+  for (const character of body) {
+    if (count === maxBodyCharacters) break;
+    end += character.length;
+    count++;
+  }
+  if (end === body.length) return body;
+  const prefix = body.slice(0, end);
+  if (body[end] === '\n' || body[end] === '\r') return prefix;
+  // A partial final line could turn a quoted or malformed marker into a valid one.
+  return prefix.slice(0, Math.max(prefix.lastIndexOf('\n'), prefix.lastIndexOf('\r')) + 1);
 }
 
 function repositoryPaths(repo) {
@@ -36,22 +68,25 @@ function repositoryPaths(repo) {
 
 function scan(repo, comment) {
   const endpoint = `repos/${repo}/issues`;
-  const issues = list(`${endpoint}?state=open&sort=created&direction=asc&per_page=100`);
+  const issues = list(`${endpoint}?state=open&sort=created&direction=asc`, issueProjection);
   const trackedPaths = repositoryPaths(repo);
-  const issuesByLocation = new Map();
-  const seen = new Set();
-
-  for (const issue of issues.sort((a, b) => a.number - b.number)) {
-    const { number, body, state } = issue;
-    if (state !== 'open' || 'pull_request' in issue || seen.has(number)) continue;
-    seen.add(number);
-    const matches = new Map();
-    const seenLocations = new Set();
-    for (const { file, symbol } of issueRecords(body ?? '', trackedPaths)) {
+  // Retain only match records across pages. Sorting these preserves output and
+  // comment order even when a later page contains an earlier issue number.
+  const reports = new Map();
+  for (const { number, body, state, isPullRequest } of issues) {
+    if (state !== 'open' || isPullRequest || reports.has(number)) continue;
+    const locations = new Map();
+    for (const { file, symbol } of issueRecords(boundedBody(body ?? ''), trackedPaths)) {
       const key = `${file}:${symbol.toLowerCase()}`;
-      if (seenLocations.has(key)) continue;
-      seenLocations.add(key);
-      const location = `${file}:${symbol}`;
+      if (!locations.has(key)) locations.set(key, `${file}:${symbol}`);
+    }
+    // Parsed filenames and symbols can be substrings backed by the full body.
+    reports.set(number, locations.size ? structuredClone(locations) : locations);
+  }
+  const issuesByLocation = new Map();
+  for (const [number, locations] of [...reports].sort(([a], [b]) => a - b)) {
+    const matches = new Map();
+    for (const [key, location] of locations) {
       const earlierIssues = issuesByLocation.get(key) ?? [];
       for (const earlier of earlierIssues) {
         const sharedLocations = matches.get(earlier) ?? [];
@@ -71,12 +106,12 @@ function scan(repo, comment) {
 
     if (!comment || messages.length === 0) continue;
     const comments = `${endpoint}/${number}/comments`;
-    const posted = new Set(list(`${comments}?per_page=100`).map(({ body }) => body?.trim()));
-    for (const message of messages) {
-      if (!posted.has(message)) {
-        github(comments, '--method', 'POST', '-f', `body=${message}`);
-      }
+    const missing = new Set(messages);
+    for (const body of list(comments, commentProjection)) {
+      missing.delete(body?.trim());
+      if (!missing.size) break;
     }
+    for (const message of missing) github(comments, '--method', 'POST', '-f', `body=${message}`);
   }
 }
 

@@ -7,6 +7,12 @@ function normalize(text) {
   return text.trim().replace(/[\t ]*\n[\t ]*/g, ' ');
 }
 
+function escapedAt(text, index) {
+  let start = index;
+  while (text[start - 1] === '\\') start--;
+  return (index - start) % 2 === 1;
+}
+
 function* flush(state) {
   const text = normalize(state.text);
   state.text = '';
@@ -23,7 +29,7 @@ function* flush(state) {
 
 // Interpret indentation relative to the containing lists and quotes. Peeking at
 // the next line must not change the current containers (it may be in a comment).
-function blockLine(raw, parents, fenced) {
+function blockLine(raw, parents, literal) {
   let content = raw.split('\t').reduce((prefix, part) => {
     const tabWidth = 4 - (prefix.length % 4);
     return prefix + ' '.repeat(tabWidth) + part;
@@ -37,7 +43,7 @@ function blockLine(raw, parents, fenced) {
   }
   const left = containers.length < parents.length;
   let entered = false;
-  if (!fenced || left) {
+  if (!literal || left) {
     let marker;
     while ((marker = /^ {0,3}(?:(>) ?|(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?! )| ))/.exec(content))) {
       containers.push(marker[1] || marker[0].length);
@@ -47,11 +53,11 @@ function blockLine(raw, parents, fenced) {
   }
   const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
   const fence = delimiter && !(delimiter[1][0] === '`' && delimiter[2].includes('`')) ? delimiter : null;
+  const pre = /^ {0,3}<pre(?=[\t >]|$)/i.test(content);
   const heading = /^ {0,3}#{1,6}(?:[\t ]+(.*)|$)/.exec(content);
-  const escapedBreak = /(?:^|[^\\])(?:\\\\)*\\$/.test(raw);
   return {
-    containers, left, entered, fence, heading, blank: !content.trim(),
-    indented: content.startsWith('    '), hardBreak: escapedBreak || / {2}$/.test(raw),
+    containers, left, entered, fence, pre, heading, blank: !content.trim(),
+    indented: content.startsWith('    '), hardBreak: escapedAt(raw, raw.length) || / {2}$/.test(raw),
     text: content, marker: fingerprint.exec(raw)?.[1],
   };
 }
@@ -91,7 +97,7 @@ function* prose(rows, state) {
       continue;
     }
     const match = inline.exec(source);
-    if (match[0] !== '<!--') {
+    if (match[0] !== '<!--' || escapedAt(source, match.index)) {
       state.text += match[0];
       continue;
     }
@@ -114,7 +120,7 @@ export function* reportTokens(body) {
   const lines = body.split(/\r\n?|\n/);
   const state = { section: '', text: '', comment: '', afterHardBreak: false };
   let containers = [];
-  let fence = '';
+  let literal = '';
   let i = 0;
   while (i < lines.length) {
     let raw = lines[i++];
@@ -130,16 +136,19 @@ export function* reportTokens(body) {
       const { text, hardBreak } = blockLine(raw, [], false);
       row = { text, hardBreak };
     } else {
-      row = blockLine(raw, containers, fence);
+      row = blockLine(raw, containers, literal);
       containers = row.containers;
-      if (row.left) fence = '';
-      if (fence) {
-        if (row.fence?.[1].startsWith(fence) && !row.fence[2].trim()) fence = '';
+      if (row.left) literal = '';
+      if (literal) {
+        const closed = literal === 'pre' ? /<\/pre>/i.test(row.text)
+          : row.fence?.[1].startsWith(literal) && !row.fence[2].trim();
+        if (closed) literal = '';
         continue;
       }
-      if (row.left || row.entered || row.fence || row.blank || row.heading) yield* flush(state);
-      if (row.fence) fence = row.fence[1];
-      if (row.fence || row.blank) continue;
+      if (row.left || row.entered || row.fence || row.pre || row.blank || row.heading) yield* flush(state);
+      if (row.fence) literal = row.fence[1];
+      if (row.pre && !/<\/pre>/i.test(row.text)) literal = 'pre';
+      if (row.fence || row.pre || row.blank) continue;
       if (row.heading) {
         yield* prose([{ text: row.heading[1] ?? '' }], state);
         state.section = normalize(state.text).replace(/(?:^|[\t ]+)#+$/, '').trim().toLowerCase();
@@ -152,7 +161,7 @@ export function* reportTokens(body) {
     while (i < lines.length) {
       const next = blockLine(lines[i], containers, false);
       // Ordinary prose may lazily continue a list item or quote without its prefix.
-      if (next.entered || next.fence || next.blank || next.heading) break;
+      if (next.entered || next.fence || next.pre || next.blank || next.heading) break;
       rows.push(next);
       i++;
     }
