@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { ciBlocker } from '../pr-ci.mjs';
 
 // Drive the dashboard's normal pollers without opening a port or contacting GitHub.
 const harness = String.raw`
@@ -60,7 +61,8 @@ cp.execFile = (cmd, args, opts, cb) => {
   };
   if (endpoint.includes('state=open') || endpoint === 'graphql') {
     calls.push('open');
-    const nodes = limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'main', isDraft: false }]
+    const nodes = limit === 'publication-ci' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number }))
+      : limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'main', isDraft: false }]
       : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
     const body = { data: { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: false } } } } };
@@ -87,6 +89,18 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (endpoint.includes('/commits/')) {
     const [, sha, kind] = /commits\/sha(\d+)\/([^?]+)/.exec(endpoint);
     calls.push(kind + ':' + sha);
+    if (limit === 'publication-ci') {
+      if (kind === 'status') {
+        const body = { state: 'success', total_count: 1 };
+        if (secondCiPass) { checks.set('status-' + sha, () => send(body)); return; }
+        return send(body);
+      }
+      const conclusion = secondCiPass ? { 1: 'failure', 2: null, 3: 'success' }[sha] : 'success';
+      const run = { id: Number(sha), status: conclusion ? 'completed' : 'in_progress', conclusion };
+      const reply = () => send({ total_count: 1, check_runs: [run] });
+      if (secondCiPass) { checks.set('runs-' + sha, reply); return; }
+      return reply();
+    }
     if (kind === 'status') {
       const body = limit === 'ci-refresh' ? { state: 'success', total_count: 1 } : { state: 'pending', total_count: 0 };
       if (limit === 'ci-refresh' && secondCiPass && sha === '1') { checks.set('status-1', () => send(body)); return; }
@@ -122,6 +136,7 @@ async function boardResponse(method, url = '/api/board') {
   return response;
 }
 const readBoard = async () => JSON.parse((await boardResponse('GET')).body).prs;
+const readPublication = async (number) => JSON.parse((await boardResponse('GET', '/api/board?publication=' + number)).body).pr;
 
 let result;
 if (limit === 'inflight-ci') {
@@ -157,24 +172,37 @@ if (limit === 'inflight-ci') {
   await fire(() => { checks.get('status-1')(); checks.get('2')(200); checks.get('4')(200); });
   now += 3000;
   result = { before, during, afterFailure, completed: await readChecks() };
+} else if (limit === 'publication-ci') {
+  const numbers = [1, 2, 3];
+  const readChecks = () => Promise.all(numbers.map(async (number) => (await readPublication(number)).checks));
+  const finish = (lookup) => fire(() => numbers.forEach((number) => checks.get(lookup + '-' + number)()));
+  await startup('open');
+  const before = await readChecks();
+  secondCiPass = true;
+  now += 5 * minute;
+  await fire(timeouts.get(5 * minute));
+  const beforeRuns = await readChecks();
+  await finish('runs');
+  const beforeStatus = await readChecks();
+  await finish('status');
+  result = { before, beforeRuns, beforeStatus, after: await readChecks() };
 } else if (limit === 'publication-owner') {
   const status = path.join(process.env.CHAT_DIR, 'status');
   mkdirSync(status);
   function writeStatus(owner, fields) {
     writeFileSync(path.join(status, owner + '.md'), '# ' + owner + '\n' + fields + '\n');
   }
-  const readPublication = async () => JSON.parse((await boardResponse('GET', '/api/board?publication=1')).body);
   writeStatus('old-owner', 'Worktrees/branches: old-tree\nCurrent: working on #1');
   writeStatus('new-owner', 'Worktrees/branches: new-tree');
   await startup('open');
   const before = (await readBoard()).items[0].owner;
   featureWorktree = 'new-tree';
   const cached = (await readBoard()).items[0].owner;
-  const byBranch = await readPublication();
+  const byBranch = await readPublication(1);
   featureWorktree = null;
   writeStatus('old-owner', 'Worktrees/branches: old-tree');
   writeStatus('triage', 'Current: working on #1');
-  const byMention = await readPublication();
+  const byMention = await readPublication(1);
   result = { before, cached, byBranch, byMention };
 } else if (limit === 'cached') {
   const before = (await readBoard()).rateLimited;
@@ -344,8 +372,19 @@ test('publication sees a reassigned branch and an updated PR mention while the b
   const { before, cached, byBranch, byMention } = runScenario(t, 'publication-owner');
   assert.equal(before, 'old-owner');
   assert.equal(cached, 'old-owner');
-  assert.equal(byBranch.pr?.owner, 'new-owner', 'publication must prefer the current branch owner over the old status mention');
-  assert.equal(byMention.pr?.owner, 'triage', 'publication must read the current status when no worktree has the head branch');
+  assert.equal(byBranch?.owner, 'new-owner', 'publication must prefer the current branch owner over the old status mention');
+  assert.equal(byMention?.owner, 'triage', 'publication must read the current status when no worktree has the head branch');
+});
+
+test('publication sees failed and pending same-head reruns before combined status completes', (t) => {
+  const { before, beforeRuns, beforeStatus, after } = runScenario(t, 'publication-ci');
+  const conclusions = (rows) => rows.map((checks) => checks.conclusion);
+  const blockers = (rows) => rows.map((checks) => ciBlocker(checks, { blockUnknown: false })?.state ?? null);
+  assert.deepEqual(conclusions(before), ['success', 'success', 'success']);
+  assert.deepEqual(blockers(beforeStatus).slice(0, 2), ['failure', 'pending']);
+  assert.equal(beforeStatus[2].conclusion, 'unknown', 'green runs alone cannot confirm the combined status');
+  assert.deepEqual(conclusions(beforeRuns), ['unknown', 'unknown', 'unknown'], 'the previous pass cannot confirm a rerun');
+  assert.deepEqual(conclusions(after), ['failure', 'pending', 'success']);
 });
 
 test('HEAD reads the live board backoff without a snapshot body', (t) => {

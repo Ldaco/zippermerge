@@ -5,9 +5,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { summarizeCi } from '../pr-ci.mjs';
 
 const tick = fileURLToPath(new URL('../coordinator-tick.mjs', import.meta.url));
 const chatScript = fileURLToPath(new URL('../../chat.sh', import.meta.url)).replaceAll('\\', '/');
+const successfulRun = { status: 'completed', conclusion: 'success' };
+const successfulChecks = summarizeCi([successfulRun]);
 
 function scratchBoard(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'zm-coordinator-'));
@@ -44,7 +47,7 @@ function scratchBoard(t) {
         const items = prs.items.map((pr) => ({
           ...pr,
           ...(publication && posting && 'ownerBeforePost' in replay && { owner: replay.ownerBeforePost }),
-          ...(posting && replay.checksBeforePost && { checks: replay.checksBeforePost }),
+          ...(publication && posting && 'checksBeforePost' in replay && { checks: replay.checksBeforePost ?? undefined }),
         }));
         if (publication) return Response.json({ pr: items.find((pr) => String(pr.number) === publication) ?? null });
         return Response.json({ ...replay.board, prs: { ...prs, items } }, { headers: replay.headers });
@@ -55,7 +58,10 @@ function scratchBoard(t) {
       if (mode === 'board-offline' || starting) {
         throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
       }
-      const pr = { number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false, sha: 'a'.repeat(40), baseRef: 'main' };
+      const pr = {
+        number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false,
+        sha: 'a'.repeat(40), baseRef: 'main', checks: ${JSON.stringify(successfulChecks)},
+      };
       if (publication) return Response.json({ pr });
       return Response.json({ meta: { stale: mode === 'stale-owner' }, prs: {
         fetchedAt: new Date().toISOString(), rateLimited: mode === 'board-backoff',
@@ -110,6 +116,13 @@ function scratchBoard(t) {
         const reply = replay.github?.[key];
         if (!reply) throw new Error('unexpected GitHub request for ' + key);
         if (reply.interrupt) process.exit(70);
+        if (replay.publishDuringCheck) {
+          const late = childProcess.spawnSync(process.env.ZM_COORDINATOR_BASH || 'bash', replay.publishDuringCheck, {
+            env: { ...process.env, CHAT_DIR: root.split(path.sep).join('/') }, encoding: 'utf8', windowsHide: true,
+          });
+          if (![0, 75].includes(late.status)) throw late.error || new Error(late.stderr);
+          writeFileSync(path.join(root, 'late-publisher-status'), String(late.status));
+        }
         const { status = 200, headers = '', body = {} } = reply;
         const output = 'HTTP/2 ' + status + '\\r\\n' + headers + '\\r\\n' + JSON.stringify(body);
         return queueMicrotask(() => callback(status >= 400 ? new Error('HTTP ' + status) : null, output, ''));
@@ -323,7 +336,7 @@ const replayHead = '67c48ca4fb0046a15a4661b2a9d0a4ef69070e9a';
 function replayBoard(items = [{ number: 123, owner: 'agent', draft: false }], overrides = {}) {
   return { meta: { stale: false }, prs: {
     fetchedAt: new Date(replayNow).toISOString(),
-    items: items.map((pr) => ({ baseRef: 'main', sha: replayHead, ...pr })), ...overrides,
+    items: items.map((pr) => ({ baseRef: 'main', sha: replayHead, checks: successfulChecks, ...pr })), ...overrides,
   } };
 }
 
@@ -597,6 +610,44 @@ for (const legacy of [false, true]) {
   });
 }
 
+for (const timing of ['during the reopened thread check', 'after the reopened thread check']) {
+  test(`NOT READY stays current when an interrupted READY publisher resumes ${timing}`, (t) => {
+    const { root, replay, runChat, posts } = scratchBoard(t);
+    const board = replayBoard();
+    const reviewThreads = { nodes: [{ isResolved: false }], pageInfo: { hasNextPage: false } };
+    const reopened = { board, github: { 'example/repo#123': replayPullRequest({ reviewThreads }) } };
+    const blocked = /@agent NOT READY .*1 unresolved review thread/;
+    const first = replay(reopened);
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(posts().length, 1);
+    assert.match(posts()[0], blocked);
+
+    const interrupted = replay({ board, github: { 'example/repo#123': replayPullRequest() }, interruptBeforeAppend: true });
+    assert.equal(interrupted.status, 72, interrupted.stderr);
+    const oldPost = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+    assert.match(oldPost[3], /@agent READY/);
+    const duringCheck = timing === 'during the reopened thread check';
+    const recovered = replay(duringCheck ? { ...reopened, publishDuringCheck: [chatScript, ...oldPost] } : reopened);
+    assert.equal(recovered.status, 0, recovered.stderr);
+    const lateStatus = duringCheck
+      ? Number(readFileSync(path.join(root, 'late-publisher-status'), 'utf8'))
+      : runChat(oldPost, reopened).status;
+    if (duringCheck && lateStatus === 0) {
+      // The old READY was visible before the check returned. The saved NOT READY needs a new announcement.
+      assert.equal(posts().filter((post) => post.includes('@agent READY')).length, 1);
+      assert.equal(posts().filter((post) => blocked.test(post)).length, 2, 'the reopened thread must follow READY on the board');
+    } else {
+      assert.equal(lateStatus, 75);
+      assert.doesNotMatch(posts().join('\n'), /@agent READY/);
+    }
+
+    const afterRecovery = posts();
+    const next = replay(reopened);
+    assert.equal(next.status, 0, next.stderr);
+    assert.deepEqual(posts(), afterRecovery);
+  });
+}
+
 test('a superseded publisher cannot append READY after recovery announces a landing hold', (t) => {
   const { replay, runChat, posts, root } = scratchBoard(t);
   const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest({ baseRefName: 'main' }) } };
@@ -648,16 +699,25 @@ for (const [label, data, expected] of [
   });
 }
 
+const pendingRun = { status: 'in_progress', conclusion: null };
+const failedRun = { status: 'completed', conclusion: 'failure' };
 for (const [label, checks, blocked] of [
-  ['failed check run', { failure: 1 }, true],
-  ['failed commit status', { conclusion: 'failure' }, true],
-  ['pending check run with partial results', { pending: 1, conclusion: 'unknown' }, true],
-  ['pending commit status', { conclusion: 'pending' }, true],
-  ['incomplete dashboard enrichment', { conclusion: 'unknown' }, false],
+  ['failed check run with successful commit status', summarizeCi([failedRun], 'success'), true],
+  ['successful check run with failed commit status', summarizeCi([successfulRun], 'failure'), true],
+  ['pending check run with unknown commit status', summarizeCi([pendingRun], 'unknown'), true],
+  ['successful check run with pending commit status', summarizeCi([successfulRun], 'pending'), true],
+  ['unavailable check runs with pending commit status', summarizeCi(null, 'pending'), true],
+  ['unavailable check runs with successful commit status', summarizeCi(null, 'success'), true],
+  ['successful check run with unknown commit status', summarizeCi([successfulRun], 'unknown'), true],
+  ['unavailable check runs and commit status', summarizeCi(null, 'unknown'), true],
+  ['missing dashboard checks', null, true],
+  ['no checks remaining when CI is required', summarizeCi([], 'none'), true],
+  ['successful check run', successfulChecks, false],
+  ['successful commit status', summarizeCi([], 'success'), false],
 ]) {
   test(`publication checks same-head CI for ${label} after GitHub returned SUCCESS`, (t) => {
     const { replay, posts } = scratchBoard(t);
-    const board = replayBoard([{ number: 123, owner: 'agent', checks: { conclusion: 'success' } }]);
+    const board = replayBoard();
     const input = { board, github: { 'example/repo#123': replayPullRequest() } };
     const result = replay({ ...input, checksBeforePost: checks });
     assert.equal(result.status, 0, result.stderr);
