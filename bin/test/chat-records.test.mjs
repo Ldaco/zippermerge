@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -143,6 +144,77 @@ test('new prints a long post in full before marking it read', (t) => {
   const body = Array.from({ length: 40 }, (_, i) => 'line ' + (i + 1)).join('\n');
   ok('post', 'writer', 'ask', body + '\n@reader last line');
   assert.match(ok('new', 'reader'), /line 40\r?\n@reader last line/);
+  assert.match(ok('new', 'reader'), /NOTHING NEW/);
+});
+
+test('a paused new reader allows a backoff checkpoint and archive before committing its marker', async (t) => {
+  const { chat, ok } = scratchBoard(t);
+  const log = path.join(chat, 'log');
+  const marker = path.join(chat, '.lastread', 'reader');
+  const prior = '20000101T000000Z_writer_note.md';
+  writeFileSync(path.join(log, prior), 'previously read\n');
+  ok('new', 'reader');
+  const large = '20000101T000001Z_writer_note.md';
+  const last = '20000101T000002Z_writer_note.md';
+  writeFileSync(path.join(log, large), 'padding line\n'.repeat(600000) + 'end of large post\n');
+  writeFileSync(path.join(log, last), 'selected before archive\n');
+
+  const read = () => promisify(execFile)('bash', [script, 'new', 'reader'], {
+    env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human' },
+    timeout: 30000, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
+  });
+  const first = read();
+  const paused = new Promise((resolve) => first.child.stdout.once('data', () => {
+    first.child.stdout.pause();
+    resolve();
+  }));
+  let output, next;
+  try {
+    await Promise.race([paused, first.then(() => { throw new Error('reader exited before producing output'); })]);
+    assert.equal(readFileSync(marker, 'utf8').trim(), prior);
+    const revision = randomUUID();
+    const rateLimitUntil = Date.now() + 20 * 60 * 1000;
+    const temporary = `coordinator-tick.json.${revision}.tmp`;
+    const stateDir = path.join(chat, 'state');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(path.join(stateDir, temporary), JSON.stringify({ revision, rateLimitUntil, notices: {} }));
+    ok('coordinator-checkpoint', temporary, 'initial');
+    assert.equal(JSON.parse(readFileSync(path.join(stateDir, 'coordinator-tick.json'), 'utf8')).rateLimitUntil, rateLimitUntil);
+
+    ok('post', 'writer', 'note', 'published during output', '--delivery-id', '732');
+    next = read();
+    assert.match(ok('archive'), /ARCHIVED 3 entries/);
+    assert.equal(readFileSync(marker, 'utf8').trim(), prior);
+  } finally {
+    first.child.stdout.resume();
+    output = (await first).stdout;
+    if (next) next = (await next).stdout;
+  }
+  assert.match(output, /end of large post/);
+  assert.match(output, /selected before archive/);
+  assert.doesNotMatch(output, /published during output/);
+  assert.match(next, /published during output/);
+  assert.doesNotMatch(next, /end of large post|selected before archive/);
+  assert.match(ok('new', 'reader'), /NOTHING NEW/);
+});
+
+test('new preserves its marker if the final output line fails', (t) => {
+  const { chat, ok } = scratchBoard(t);
+  const marker = path.join(chat, '.lastread', 'reader');
+  const prior = '20000101T000000Z_writer_note.md';
+  writeFileSync(path.join(chat, 'log', prior), 'previously read\n');
+  ok('new', 'reader');
+  writeFileSync(path.join(chat, 'log', '20000101T000001Z_writer_note.md'), 'retry this body\n');
+  const bashEnv = path.join(chat, 'fail-output.sh').replaceAll('\\', '/');
+  writeFileSync(bashEnv, 'echo() { if [[ "$1" == "--- read up to log/"* ]]; then return 1; fi; builtin echo "$@"; }\n');
+  const failed = spawnSync('bash', [script, 'new', 'reader'], {
+    env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), BASH_ENV: bashEnv }, encoding: 'utf8',
+  });
+  assert.ifError(failed.error);
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stdout, /retry this body/);
+  assert.equal(readFileSync(marker, 'utf8').trim(), prior);
+  assert.match(ok('new', 'reader'), /retry this body/);
   assert.match(ok('new', 'reader'), /NOTHING NEW/);
 });
 

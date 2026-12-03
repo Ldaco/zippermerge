@@ -32,7 +32,6 @@ const calls = [];
 const checks = new Map();
 const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors', 'ci-enrichment-404'].includes(limit);
 let secondCiPass = false;
-let featureWorktree = 'old-tree';
 let inventory;
 let nudgeStderr;
 let finishNudge;
@@ -50,7 +49,7 @@ cp.execFile = (cmd, args, opts, cb) => {
     return cb(null, '', error);
   }
   if (limit === 'publication-owner' && cmd === 'git' && args.includes('worktree') && args.includes('--porcelain')) {
-    const listing = featureWorktree ? 'worktree ' + path.join(process.env.ZM_REPO, featureWorktree) + '\nbranch refs/heads/feature\n' : '';
+    const listing = 'worktree ' + path.join(process.env.ZM_REPO, 'old-tree') + '\nbranch refs/heads/feature\n';
     return cb(null, listing, '');
   }
   if (cmd !== 'gh') return cb(null, '', '');
@@ -62,7 +61,7 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (endpoint.includes('state=open') || endpoint === 'graphql') {
     calls.push('open');
     const nodes = limit === 'publication-ci' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number }))
-      : limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'main', isDraft: false }]
+      : limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
       : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
     const body = { data: { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: false } } } } };
@@ -205,21 +204,28 @@ if (limit === 'inflight-ci') {
   function writeStatus(owner, fields) {
     writeFileSync(path.join(status, owner + '.md'), '# ' + owner + '\n' + fields + '\n');
   }
-  writeStatus('old-owner', 'Worktrees/branches: old-tree\nCurrent: working on #1');
+  writeStatus('old-owner', 'Worktrees/branches: old-tree -> feature\nPRs: #1 (open)');
   writeStatus('new-owner', 'Worktrees/branches: new-tree');
   await startup('open');
   const before = (await readBoard()).items[0].owner;
-  featureWorktree = 'new-tree';
-  const cached = (await readBoard()).items[0].owner;
-  const byBranch = await readPublication(1);
-  featureWorktree = null;
-  writeStatus('old-owner', 'Worktrees/branches: old-tree');
-  writeStatus('triage', 'Current: working on #1');
   const state = path.join(process.env.CHAT_DIR, 'state');
   mkdirSync(state, { recursive: true });
   const holds = path.join(state, 'pr-holds.json');
+  writeFileSync(holds, JSON.stringify({ byOwnerNonMainBase: { 'new-owner': 'wait on release' } }));
+  writeStatus('old-owner', 'Worktrees/branches: old-tree -> feature\nCurrent: reviewing #1\nPRs: #10 (waiting for #1)');
+  writeStatus('new-owner', 'PRs:\n- test/repo#1 (open)');
+  const cached = (await readBoard()).items[0].owner;
+  const handedOff = await readPublication(1);
+  now += 3000;
+  const refreshed = (await readBoard()).items[0].owner;
+  writeStatus('triage', 'PRs: https://github.com/test/repo/pull/1');
+  const competing = await readPublication(1);
+  writeStatus('new-owner', 'PRs: other/repo#1');
+  writeStatus('triage', 'PRs: https://github.com/other/repo/pull/1\nHot files: #1');
+  const unclaimed = await readPublication(1);
+  writeStatus('triage', 'PRs: https://github.com/test/repo/pull/1');
   writeFileSync(holds, JSON.stringify({ byNumber: { 1: 'waiting for release' } }));
-  const byMention = await readPublication(1);
+  const byUrl = await readPublication(1);
   const unknownHolds = [];
   for (const invalid of ['{', '{"byNumber":[]}']) {
     writeFileSync(holds, invalid);
@@ -228,7 +234,7 @@ if (limit === 'inflight-ci') {
   writeFileSync(holds, '{}');
   now += 5 * minute;
   const expired = await readPublication(1);
-  result = { before, cached, byBranch, byMention, unknownHolds, expired };
+  result = { before, cached, handedOff, refreshed, competing, unclaimed, byUrl, unknownHolds, expired };
 } else if (limit === 'cached') {
   const before = (await readBoard()).rateLimited;
   now += 1000;
@@ -393,14 +399,16 @@ test('a cached board response exposes the current backoff when it starts and exp
   assert.match(nudgeOutput.join('\n'), /skipping during GitHub rate-limit backoff/);
 });
 
-test('publication sees a reassigned branch and an updated PR mention while the board is cached', (t) => {
-  const { before, cached, byBranch, byMention, unknownHolds, expired } = runScenario(t, 'publication-owner');
+test('publication uses the unique explicit PRs claimant and that owner’s landing hold while the board is cached', (t) => {
+  const { before, cached, handedOff, refreshed, competing, unclaimed, byUrl, unknownHolds, expired } = runScenario(t, 'publication-owner');
   assert.equal(before, 'old-owner');
   assert.equal(cached, 'old-owner');
-  assert.equal(byBranch?.owner, 'new-owner', 'publication must prefer the current branch owner over the old status mention');
-  assert.equal(byBranch.hold, '');
-  assert.equal(byMention?.owner, 'triage', 'publication must read the current status when no worktree has the head branch');
-  assert.equal(byMention.hold, 'hold: waiting for release');
+  assert.deepEqual([handedOff?.owner, handedOff?.hold], ['new-owner', 'hold: wait on release']);
+  assert.equal(refreshed, 'new-owner', 'the ordinary board must also use the explicit PRs claim');
+  assert.equal(competing?.owner, null, 'two PRs field claims must defer assignment');
+  assert.equal(unclaimed?.owner, null, 'a checkout, incidental mentions, and other-repository claims cannot assign this PR');
+  assert.equal(byUrl?.owner, 'triage');
+  assert.equal(byUrl.hold, 'hold: waiting for release');
   assert.deepEqual(unknownHolds, [null, null], 'malformed hold rules cannot confirm that the PR is free to land');
   assert.equal(expired, null, 'publication must withhold an expired inventory row');
 });

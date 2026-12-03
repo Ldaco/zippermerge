@@ -365,16 +365,19 @@ function cliFixture(t) {
   const chatRoot = temporaryChat(t);
   writeFileSync(path.join(chatRoot, 'config.env'), `ZM_PR_REPO=${REPO}\n`);
   const mockedGh = path.join(chatRoot, 'mock-gh.mjs');
-  const ready = response(pullRequest()).out;
+  const replyFile = path.join(chatRoot, 'mock-pr.json');
+  const setPullRequest = (pr) => writeFileSync(replyFile, response(pr).out);
+  setPullRequest(pullRequest());
   const draft = response(pullRequest({ isDraft: true })).out;
   writeFileSync(mockedGh, `
     import childProcess from 'node:child_process';
+    import { readFileSync } from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
     childProcess.execFile = (program, args, options, callback) => {
       if (program !== 'gh' || !args.includes('owner=acme') || !args.includes('name=widgets')) {
         throw new Error('Unexpected command: ' + program + ' ' + args.join(' '));
       }
-      callback(null, args.includes('number=124') ? ${JSON.stringify(draft)} : ${JSON.stringify(ready)}, '');
+      callback(null, args.includes('number=124') ? ${JSON.stringify(draft)} : readFileSync(${JSON.stringify(replyFile)}, 'utf8'), '');
     };
     syncBuiltinESMExports();
   `);
@@ -382,7 +385,49 @@ function cliFixture(t) {
   const env = { ...process.env, CHAT_DIR: chatRoot };
   delete env.ZM_PR_REPO;
   const launch = (entry, ...args) => spawnSync(process.execPath, ['--import', pathToFileURL(mockedGh).href, entry, ...args], { encoding: 'utf8', env });
-  return { chatRoot, cli, launch };
+  return { chatRoot, cli, launch, setPullRequest };
+}
+
+for (const state of ['APPROVED', 'COMMENTED']) {
+  test(`verified finding clearance survives a push and CLI restart for a ${state} review`, (t) => {
+    const { cli, launch, setPullRequest } = cliFixture(t);
+    const nextHead = 'c'.repeat(40);
+    const finding = review({
+      id: 'finding', body: 'Verdict: findings', commit: { oid: OLD_HEAD },
+      url: 'https://github.com/acme/widgets/pull/123#pullrequestreview-1',
+    });
+    const clearance = review({
+      id: 'clear', state, body: state === 'APPROVED' ? 'Verified the fix.' : `Codex review of ${HEAD} - Verdict: no findings`,
+      submittedAt: '2026-01-01T00:01:00Z',
+    });
+    const freshReview = review({
+      id: 'fresh', author: { login: 'other-reviewer' }, commit: { oid: nextHead }, submittedAt: '2026-01-01T00:02:00Z',
+    });
+    function check(head, reviews, code, expected) {
+      setPullRequest(pullRequest({
+        headRefOid: head, commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
+        reviews: connection(reviews),
+      }));
+      const result = launch(cli, '123');
+      assert.equal(result.status, code, result.stdout + result.stderr);
+      assert.match(result.stdout.trim(), expected);
+    }
+
+    check(OLD_HEAD, [finding], 1, /review findings from reviewer/);
+    // The CLI saw H2, but did not see this clearance until H3. A reference to H2 alone cannot verify it.
+    check(HEAD, [finding], 1, /review findings from reviewer/);
+    check(nextHead, [finding, clearance, freshReview], 1, /review findings from reviewer/);
+    // Use a different review ID for the clearance actually observed on H2.
+    const verified = { ...clearance, id: 'verified' };
+    check(HEAD, [finding, verified], 0, /^READY /);
+    check(nextHead, [finding, verified], 1, / - no real review on current head$/);
+    check(nextHead, [finding, verified, freshReview], 0, /^READY .*realReviews=1/);
+
+    const laterFinding = { ...finding, id: 'later', submittedAt: '2026-01-01T00:03:00Z', commit: { oid: nextHead } };
+    check(nextHead, [finding, verified, freshReview, laterFinding], 1, /review findings from reviewer/);
+    check(nextHead, [finding, { ...verified, state: 'DISMISSED' }, freshReview, clearance], 1, /review findings from reviewer/);
+    check(nextHead, [finding, freshReview], 1, /review findings from reviewer/);
+  });
 }
 
 test('the CLI exits 0, 1 or 2 and reads config.env when the repo is omitted', (t) => {

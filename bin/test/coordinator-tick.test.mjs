@@ -48,6 +48,7 @@ function scratchBoard(t) {
         const items = prs.items.map((pr) => ({
           ...pr,
           ...(publication && posting && 'ownerBeforePost' in replay && { owner: replay.ownerBeforePost }),
+          ...(publication && posting && 'headBeforePost' in replay && { sha: replay.headBeforePost }),
           ...(publication && posting && 'checksBeforePost' in replay && { checks: replay.checksBeforePost ?? undefined }),
         }));
         if (publication) {
@@ -88,6 +89,7 @@ function scratchBoard(t) {
         if (args[1] === 'post') {
           writeFileSync(path.join(root, 'posting'), '');
           if (replay?.holdBeforePost && args[4].includes(' READY ')) writeFileSync(path.join(root, 'state', 'pr-holds.json'), JSON.stringify(replay.holdBeforePost));
+          if (replay?.depsBeforePost !== undefined) writeFileSync(path.join(root, 'deps.json'), replay.depsBeforePost);
         }
         if (args[1] === 'post' && (replay?.advanceReader || replay?.lateDelivery)) {
           const chat = (...params) => {
@@ -716,6 +718,41 @@ for (const [label, data, expected] of [
 
 const pendingRun = { status: 'in_progress', conclusion: null };
 const failedRun = { status: 'completed', conclusion: 'failure' };
+
+for (const [change, current, blocked] of [
+  ['added prerequisite', JSON.stringify({ 'example/repo#123': ['example/dep#9'] }), true],
+  ['unreadable dependency list', '{', true],
+  ['another PR changed', JSON.stringify({ 'example/repo#456': ['example/dep#9'] }), false],
+]) {
+  test(`publication revalidates the prerequisite list after the check: ${change}`, (t) => {
+    const { root, posts, replay } = scratchBoard(t);
+    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+    const first = replay({ ...input, depsBeforePost: current });
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(posts().some((p) => p.includes('@agent READY')), !blocked);
+    const retry = replay({ ...input, github: { ...input.github, 'example/dep#9': { body: { data: { repository: { pullRequest: { merged: false } } } } } } });
+    assert.equal(retry.status, 0, retry.stderr);
+    if (blocked) assert.match(posts().join('\n'), /@agent NOT READY/);
+    if (change === 'added prerequisite') assert.match(readFileSync(path.join(root, 'gh-calls'), 'utf8'), /example\/dep#9/);
+  });
+}
+
+for (const [label, evidence, expected] of [
+  ['CI failure', { commits: { nodes: [{ commit: { oid: replayHead, statusCheckRollup: { state: 'FAILURE' } } }] } }, /CI FAILURE/],
+  ['review blocker and link', { findings: true }, /#pullrequestreview-42/],
+]) {
+  test(`publication binds ${label} to the head that was evaluated`, (t) => {
+    const { posts, replay } = scratchBoard(t);
+    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest(evidence) } };
+    const changed = replay({ ...input, headBeforePost: 'b'.repeat(40), checksBeforePost: successfulChecks });
+    assert.equal(changed.status, 0, changed.stderr);
+    assert.deepEqual(posts(), []);
+    const confirmed = replay(input);
+    assert.equal(confirmed.status, 0, confirmed.stderr);
+    assert.match(posts().join('\n'), expected);
+  });
+}
+
 for (const [label, checks, blocked, requireCi = true] of [
   ['failed check run with successful commit status', summarizeCi([failedRun], 'success'), true],
   ['successful check run with failed commit status', summarizeCi([successfulRun], 'failure'), true],
