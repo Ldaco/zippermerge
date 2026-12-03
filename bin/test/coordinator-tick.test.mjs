@@ -101,6 +101,7 @@ function scratchBoard(t) {
       } });
     };
     const connection = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
+    const githubCalls = new Map();
     const execFile = childProcess.execFile;
     childProcess.execFile = (command, args, opts, callback) => {
       if (command !== 'gh') {
@@ -146,7 +147,10 @@ function scratchBoard(t) {
         const cursor = field('endCursor');
         const key = field('owner') + '/' + field('name') + '#' + number + (cursor ? ':' + cursor : '');
         appendFileSync(path.join(root, 'gh-calls'), key + '\\n');
-        const reply = replay.github?.[key];
+        const fixture = replay.github?.[key];
+        const index = githubCalls.get(key) ?? 0;
+        githubCalls.set(key, index + 1);
+        const reply = Array.isArray(fixture) ? fixture[index] : fixture;
         if (!reply) throw new Error('unexpected GitHub request for ' + key);
         if (reply.interrupt) process.exit(70);
         if (replay.publishDuringCheck) {
@@ -367,10 +371,11 @@ test('an invalid PR repository does not stop an approved local drainer', (t) => 
 const replayNow = Date.parse('2026-12-01T21:00:00Z');
 const reviewLink = 'https://github.com/example/repo/pull/123#pullrequestreview-42';
 const replayHead = '67c48ca4fb0046a15a4661b2a9d0a4ef69070e9a';
+const reviewUpdatedAt = '2026-12-01T20:50:00Z';
 function replayBoard(items = [{ number: 123, owner: 'agent' }], overrides = {}) {
   return { meta: { stale: false }, prs: {
     fetchedAt: new Date(replayNow).toISOString(),
-    items: items.map((pr) => ({ draft: false, baseRef: 'main', sha: replayHead, checks: successfulChecks, ...pr })), ...overrides,
+    items: items.map((pr) => ({ draft: false, baseRef: 'main', sha: replayHead, updatedAt: reviewUpdatedAt, checks: successfulChecks, ...pr })), ...overrides,
   } };
 }
 
@@ -378,7 +383,7 @@ function replayPullRequest({ findings = false, ...overrides } = {}) {
   const head = replayHead;
   const connection = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
   const pullRequest = {
-    state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head, baseRefName: 'main',
+    state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head, baseRefName: 'main', updatedAt: reviewUpdatedAt,
     author: { login: 'agent' }, reviewDecision: null,
     commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
     reviewThreads: connection([]),
@@ -390,6 +395,71 @@ function replayPullRequest({ findings = false, ...overrides } = {}) {
     ...overrides,
   };
   return { body: { data: { repository: { pullRequest } } } };
+}
+
+test('final review proof rejects a paused READY after its review revision changes or its proof expires', (t) => {
+  const { root, replay, runChat, posts } = scratchBoard(t);
+  const number = 'example/repo#123';
+  const input = { board: replayBoard(), github: { [number]: replayPullRequest() }, now: replayNow };
+  const paused = replay({ ...input, interruptBeforeAppend: true });
+  assert.equal(paused.status, 72, paused.stderr);
+  const oldPost = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+  const changedAt = '2026-12-01T21:00:01Z';
+  const board = replayBoard([{ number: 123, owner: 'agent', updatedAt: changedAt }]);
+  const github = { [number]: replayPullRequest({ updatedAt: changedAt, reviewDecision: 'CHANGES_REQUESTED' }) };
+  for (const current of [{ board, github, now: replayNow + 1000 }, { ...input, now: replayNow + 60000 }]) {
+    const delayed = runChat(oldPost, current);
+    assert.equal(delayed.status, 75, delayed.stderr);
+    assert.deepEqual(posts(), []);
+  }
+  const next = replay({ board, github });
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(posts().join('\n'), /NOT READY .*CHANGES_REQUESTED/);
+});
+
+for (const change of ['change request', 'findings', 'reopened thread on page two', 'unreadable review page', 'different green review', 'missing revision']) {
+  test(`final review proof withholds READY for ${change}`, (t) => {
+    const { replay, posts } = scratchBoard(t);
+    const key = 'example/repo#123';
+    const latest = replayPullRequest({ findings: change === 'findings' });
+    const pr = latest.body.data.repository.pullRequest;
+    const github = { [key]: [replayPullRequest(), latest] };
+    if (change === 'change request') pr.reviews.nodes[0].state = 'CHANGES_REQUESTED';
+    if (change === 'reopened thread on page two') {
+      pr.reviewThreads.pageInfo = { hasNextPage: true, endCursor: 'threads' };
+      github[key + ':threads'] = replayPullRequest({ reviewThreads: { nodes: [{ isResolved: false }], pageInfo: { hasNextPage: false } } });
+    }
+    if (change === 'unreadable review page') {
+      pr.reviews.pageInfo = { hasNextPage: true, endCursor: 'reviews' };
+      github[key + ':reviews'] = { status: 503 };
+    }
+    if (change === 'different green review') pr.reviews.nodes[0].id = 'replacement-review';
+    if (change === 'missing revision') delete pr.updatedAt;
+    const result = replay({ board: replayBoard(), github });
+    assert.ok(result.status === 0 || result.status === 1, result.stderr);
+    assert.doesNotMatch(posts().join('\n'), /@agent READY/);
+    const recovered = replay({ board: replayBoard(), github: { [key]: replayPullRequest() } });
+    assert.equal(recovered.status, 0, recovered.stderr);
+    assert.equal(posts().filter((post) => post.includes('@agent READY')).length, 1);
+  });
+}
+
+for (const status of [401, 429]) {
+  test(`final review proof preserves the GitHub HTTP ${status} incident`, (t) => {
+    const { root, replay, posts } = scratchBoard(t);
+    const key = 'example/repo#123';
+    const github = { [key]: [replayPullRequest(), { status, headers: 'Retry-After: 1200\r\n' }] };
+    const result = replay({ board: replayBoard(), github, now: replayNow });
+    assert.doesNotMatch(posts().join('\n'), /@agent READY/);
+    if (status === 401) {
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(posts().join('\n'), /GitHub authentication failed/);
+    } else {
+      assert.match(posts().join('\n'), /paused after a GitHub rate limit/);
+      const saved = JSON.parse(readFileSync(path.join(root, 'state', 'coordinator-tick.json'), 'utf8'));
+      assert.equal(saved.rateLimitUntil, replayNow + 20 * 60 * 1000);
+    }
+  });
 }
 
 test('authentication errors across lookup types share one incident while other PRs stay checked', async (t) => {

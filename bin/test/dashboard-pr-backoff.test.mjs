@@ -74,6 +74,9 @@ const calls = [];
 const checks = new Map();
 const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors', 'ci-enrichment-404'].includes(limit);
 let secondCiPass = false;
+const slowSweep = limit.startsWith('slow-sweep-');
+const pendingCi = [];
+const timeoutBudgets = [];
 let inventory;
 let nudgeStderr;
 let finishNudge;
@@ -105,7 +108,10 @@ cp.execFile = (cmd, args, opts, cb) => {
   };
   if (endpoint.includes('state=open') || endpoint === 'graphql') {
     calls.push('open');
-    const nodes = ['publication-ci', 'publication-batch', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number, baseRefName: 'main' }))
+    if (slowSweep && secondCiPass && limit === 'slow-sweep-inventory-failure') return send({}, 502, '', 'HTTP 502');
+    const nodes = slowSweep ? Array.from({ length: 60 }, (_, i) => ({ number: 60 - i, headRefOid: 'sha' + (60 - i) }))
+      : limit === 'ci-budget' ? [{ number: 1, headRefOid: 'sha1' }, { number: 2, headRefOid: 'sha2' }]
+      : ['publication-ci', 'publication-batch', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number, baseRefName: 'main' }))
       : limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
       : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
@@ -133,6 +139,19 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (endpoint.includes('/commits/')) {
     const [, sha, kind] = /commits\/sha(\d+)\/([^?]+)/.exec(endpoint);
     calls.push(kind + ':' + sha);
+    if (slowSweep) {
+      const body = kind === 'status' ? { state: 'success', total_count: 1 } : { total_count: 0, check_runs: [] };
+      pendingCi.push(() => send(body));
+      return;
+    }
+    if (limit === 'ci-budget' && sha === '1') {
+      timeoutBudgets.push(opts.timeout);
+      if (kind === 'status') return cb(new Error('simulated status timeout'), '', 'status timeout');
+      const first = endpoint.endsWith('&page=1');
+      const runs = Array.from({ length: first ? 100 : 1 }, (_, i) => ({ id: first ? i : 100, status: 'completed', conclusion: 'success' }));
+      now += 19000;
+      return send({ total_count: 101, check_runs: runs });
+    }
     if (limit === 'publication-batch' && kind === 'check-runs') {
       const conclusion = secondCiPass && sha === '1' ? 'failure' : 'success';
       return send({ total_count: 1, check_runs: [{ id: Number(sha), status: 'completed', conclusion }] });
@@ -198,7 +217,25 @@ const readBoard = async () => JSON.parse((await boardResponse('GET')).body).prs;
 const readPublication = async (number) => JSON.parse((await boardResponse('GET', '/api/board?publication=' + number)).body).pr;
 
 let result;
-if (limit === 'inflight-ci') {
+if (slowSweep) {
+  await startup('open');
+  const first = (await readPublication(60))?.checks.conclusion;
+  const start = now;
+  for (let step = 1; step <= 30; step++) {
+    now = start + step * 11000;
+    if (step === 22) {
+      secondCiPass = true;
+      await fire(timeouts.get(4 * minute));
+    }
+    await fire(() => pendingCi.splice(0).forEach((finish) => finish()));
+  }
+  result = { first, last: (await readPublication(60))?.checks.conclusion ?? null,
+    inventories: calls.filter((call) => call === 'open').length, error: (await readBoard()).inventoryError };
+} else if (limit === 'ci-budget') {
+  await startup('open');
+  result = { timeoutBudgets, first: (await readPublication(1))?.checks.commitStatus,
+    other: (await readPublication(2))?.checks.conclusion, error: (await readBoard()).ciError };
+} else if (limit === 'inflight-ci') {
   await startup('open');
   const availableBeforeCi = Boolean((await readBoard()).fetchedAt);
   await fire(() => checks.get('1')(403));
@@ -520,6 +557,21 @@ test('CI refresh retains checks for unchanged heads and exposes results as each 
     afterFailure: ['unknown', 'success', 'unknown'],
     completed: ['unknown', 'success', 'success'],
   });
+});
+
+for (const [scenario, last, error] of [['success', 'success', null], ['inventory-failure', null, 'HTTP 502']]) {
+  test('a slow CI sweep refreshes inventory independently: ' + scenario, (t) => {
+    assert.deepEqual(runScenario(t, 'slow-sweep-' + scenario), { first: 'unknown', last, inventories: 2, error });
+  });
+}
+
+test('CI pagination and status share one bounded per-PR timeout', (t) => {
+  const { timeoutBudgets, first, other, error } = runScenario(t, 'ci-budget');
+  assert.equal(timeoutBudgets.length, 3);
+  assert.ok(timeoutBudgets[2] > 0 && timeoutBudgets[2] < timeoutBudgets[0], JSON.stringify(timeoutBudgets));
+  assert.equal(first, 'unknown');
+  assert.equal(other, 'none');
+  assert.equal(error, 'status timeout');
 });
 
 test('a cached board response exposes the current backoff when it starts and expires', (t) => {

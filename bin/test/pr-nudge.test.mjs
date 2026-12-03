@@ -42,6 +42,7 @@ globalThis.fetch = async (url) => ({
     if (ownership && new URL(url).searchParams.has('publication')) {
       const attempt = Number(process.env.MOCK_PUBLICATION_ATTEMPT);
       if (!attempt) throw new Error('only the guarded append may revalidate a nudge');
+      if (ownership.publicationOffline) throw new Error('injected dashboard connection reset');
       const numbers = new URL(url).searchParams.get('publication').split(',').map(Number);
       const live = ownership.live?.[attempt - 1];
       const prs = numbers.map((number, i) => ({
@@ -95,7 +96,9 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (ownership && graphql) {
     const data = JSON.parse('${graph(completeReview)}');
     const prs = data.data.repository.pullRequests;
-    prs.nodes = items.map((pr) => ({ ...prs.nodes[0], number: pr.number }));
+    prs.nodes = items.map((pr) => ({
+      ...prs.nodes[0], number: pr.number, reviewDecision: ownership.reviews?.[pr.number] ?? prs.nodes[0].reviewDecision,
+    }));
     return cb(null, JSON.stringify(data), '');
   }
   if (mode === 'early-limit') {
@@ -242,7 +245,7 @@ test('nudge revalidates assigned ownership before an owner note and again before
   assert.ok(readState().posted.alice);
 });
 
-test('nudge defers a newly held or failing PR and preserves its prior row and post history', (t) => {
+test('nudge defers a newly held or failing PR and retains only its delivery history', (t) => {
   const { state, run, readState } = fixture(t);
   const board = { owner: 'alice', ownershipState: 'assigned' };
   const previous = { rows: [{ number: 7, owner: 'alice', ready: false, blockers: ['draft'] }], posted: { alice: { at: 123, sig: 'previous' } } };
@@ -250,10 +253,48 @@ test('nudge defers a newly held or failing PR and preserves its prior row and po
   for (const changed of [{ hold: 'hold: release freeze' }, { checks: { conclusion: 'failure', failure: 1 } }]) {
     const { stdout } = run('ownership', JSON.stringify({ board, live: [{ ...board, ...changed }] }), 'board-head', 'main', '--post');
     assert.doesNotMatch(stdout, /mock owner note/);
-    assert.deepEqual(readState().rows, previous.rows);
+    const [row] = readState().rows;
+    assert.equal(row.ready, false);
+    assert.equal(row.headSha, 'board-head');
+    assert.equal(row.draft, false);
+    assert.doesNotMatch(row.blockers.join(' '), /draft/);
+    assert.match(row.blockers.join(' '), /unverified/i);
     assert.deepEqual(readState().posted, previous.posted);
   }
 });
+
+for (const [name, patch, expectedBlocker] of [
+  ['review', { reviews: { 7: 'CHANGES_REQUESTED' } }, 'changes requested'],
+  ['draft', { draft: true }, 'draft'],
+  ['hold', { hold: 'release freeze' }, 'hold: release freeze'],
+  ['CI', { checks: { conclusion: 'failure', failure: 1 } }, 'CI failing (1)'],
+  ['offline publication', { reviews: { 7: 'CHANGES_REQUESTED' }, publicationOffline: true }, 'changes requested'],
+]) {
+  test('deferred owner group retains current PR evidence for ' + name, (t) => {
+    const { state, run, readState } = fixture(t);
+    const board = [7, 8].map((number) => ({ number, owner: 'alice', ownershipState: 'assigned' }));
+    const poll = (scenario) => run('ownership', JSON.stringify(scenario), 'board-head', 'main', '--post');
+    assert.match(poll({ board }).stdout, /mock owner note/);
+    const prior = readState();
+    assert.deepEqual(prior.rows.map((row) => row.ready), [true, true]);
+    if (patch.draft) board[0].draft = true;
+    if (patch.checks) board[0].checks = patch.checks;
+    if (patch.hold) writeFileSync(path.join(path.dirname(state), 'pr-holds.json'), JSON.stringify({ byNumber: { 7: patch.hold } }));
+    const live = [[{ hold: patch.hold ? expectedBlocker : '' }, { owner: 'bob' }]];
+    const { stdout } = poll({ board, live, reviews: patch.reviews, publicationOffline: patch.publicationOffline });
+    assert.doesNotMatch(stdout, /mock owner note/);
+    const next = readState();
+    assert.deepEqual(next.posted, prior.posted);
+    const byNumber = new Map(next.rows.map((row) => [row.number, row]));
+    const blocked = byNumber.get(7);
+    assert.equal(blocked.ready, false, 'a withheld group note cannot bring back the old green row');
+    assert.ok(blocked.blockers.includes(expectedBlocker), JSON.stringify(blocked));
+    assert.equal(blocked.draft, Boolean(patch.draft));
+    assert.equal(blocked.ci, patch.checks?.conclusion ?? 'success');
+    assert.equal(byNumber.get(8).ready, false);
+    assert.match(byNumber.get(8).blockers.join(' '), /unverified/i);
+  });
+}
 
 test('a grouped nudge goes through one guarded publication lookup for both rows', (t) => {
   const { run, readState } = fixture(t);

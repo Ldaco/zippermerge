@@ -219,6 +219,65 @@ test('new preserves its marker if the final output line fails', (t) => {
   assert.match(ok('new', 'reader'), /NOTHING NEW/);
 });
 
+for (const fault of ['pause', 'I/O error']) {
+  test(`a cross-device reader handles a record transfer ${fault} without losing its marker`, async (t) => {
+    const { chat, ok } = scratchBoard(t);
+    const log = path.join(chat, 'log');
+    const earlier = '20000101T000000Z_writer_note.md';
+    const later = '20000101T000001Z_writer_note.md';
+    writeFileSync(path.join(log, earlier), 'already read\n');
+    ok('new', 'reader');
+    writeFileSync(path.join(log, later), 'selected before archive\n');
+    const marker = path.join(chat, '.lastread', 'reader');
+    const bashEnv = path.join(chat, 'cross-device.sh').replaceAll('\\', '/');
+    writeFileSync(bashEnv, [
+      'exec 7<&0',
+      'ln() { return 1; }', // EXDEV for the snapshot-directory link.
+      'transfer() {',
+      '  if [[ "$TRANSFER_FAULT" == "I/O error" ]]; then return 1; fi',
+      '  if [[ ! -e "$CHAT_DIR/transferring" ]]; then',
+      '    : > "$CHAT_DIR/transferring"; echo "transfer paused"; IFS= read -r resume <&7',
+      '  fi',
+      '}',
+      'cp() { transfer && command cp "$@"; }',
+      'awk() { transfer && command awk "$@"; }',
+    ].join('\n'));
+    const reading = promisify(execFile)('bash', [script, 'new', 'reader'], {
+      env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), BASH_ENV: bashEnv, TRANSFER_FAULT: fault },
+      timeout: 30000, windowsHide: true,
+    });
+    if (fault === 'I/O error') {
+      await assert.rejects(reading);
+      assert.equal(readFileSync(marker, 'utf8').trim(), earlier);
+      assert.match(ok('new', 'reader'), /selected before archive/);
+      return;
+    }
+    const paused = new Promise((resolve) => {
+      let output = '';
+      reading.child.stdout.on('data', (chunk) => { output += chunk; if (output.includes('transfer paused')) resolve(); });
+    });
+    let output;
+    try {
+      await Promise.race([paused, reading.then(() => { throw new Error('transfer never paused'); })]);
+      const stateDir = path.join(chat, 'state');
+      mkdirSync(stateDir, { recursive: true });
+      const revision = randomUUID();
+      const rateLimitUntil = Date.now() + 3600 * 1000;
+      const temporary = `coordinator-tick.json.${revision}.tmp`;
+      writeFileSync(path.join(stateDir, temporary), JSON.stringify({ revision, rateLimitUntil, notices: {} }));
+      ok('coordinator-checkpoint', temporary, 'initial');
+      assert.equal(JSON.parse(readFileSync(path.join(stateDir, 'coordinator-tick.json'), 'utf8')).rateLimitUntil, rateLimitUntil);
+      assert.match(ok('archive'), /ARCHIVED 2 entries/);
+      assert.equal(readFileSync(marker, 'utf8').trim(), earlier);
+    } finally {
+      reading.child.stdin.end('\n');
+      output = (await reading).stdout;
+    }
+    assert.match(output, /selected before archive/);
+    assert.equal(readFileSync(marker, 'utf8').trim(), later);
+  });
+}
+
 test('new reaps its own abandoned snapshot and retries hard links after an oversized command', (t) => {
   const { chat, ok } = scratchBoard(t);
   ok('new', 'reader');
@@ -267,17 +326,19 @@ test('a delivery ID publishes one log record and survives archival', (t) => {
   assert.equal(readFileSync(path.join(chat, 'log', 'archive', name), 'utf8'), record);
 });
 
-for (const [policy, mask] of [['standard', '022'], ['private', '077'], ['group writable', '002'], ['default ACL', '077']]) {
+for (const [policy, mask] of [['standard', '022'], ['private', '077'], ['group writable', '002'], ['POSIX default ACL', '077'], ['Windows inherited ACL', '077']]) {
   test(`keyed and coordinator posts inherit ordinary record permissions under ${policy} policy`, (t) => {
+    if (policy === 'POSIX default ACL' && process.platform === 'win32') return t.skip('Windows uses native DACLs, covered by the Windows inherited ACL row');
+    if (policy === 'Windows inherited ACL' && process.platform !== 'win32') return t.skip('Windows inherited ACLs require a Windows filesystem');
     const { chat } = scratchBoard(t);
     const log = path.join(chat, 'log');
-    const windowsAcl = policy === 'default ACL' && process.platform === 'win32';
+    const windowsAcl = policy === 'Windows inherited ACL';
     if (windowsAcl) {
       // Grant Local Service inherited read access only within this scratch log.
       const acl = spawnSync('icacls.exe', [log, '/grant', '*S-1-5-19:(OI)(CI)(IO)R'], { encoding: 'utf8' });
       assert.ifError(acl.error);
       assert.equal(acl.status, 0, acl.stderr || acl.stdout);
-    } else if (policy === 'default ACL') {
+    } else if (policy === 'POSIX default ACL') {
       const entries = 'u::rwx,g::r-x,g:12345:rw-,m::rwx,o::---';
       const acl = process.platform === 'linux' ? spawnSync('python3', ['-c', `
 import ctypes as c, errno, os, sys
@@ -342,7 +403,7 @@ if acl.acl_set_file(os.fsencode(sys.argv[1]), 0x4000, c.c_void_p(value)):  # ACL
       const acls = result.stdout.trim().split(/\r?\n/);
       assert.equal(acls.length, records.length);
       assert.deepEqual(acls, acls.map(() => acls[0]));
-    } else if (policy === 'default ACL') {
+    } else if (policy === 'POSIX default ACL') {
       const acls = records.map((file) => {
         const result = process.platform === 'linux' ? spawnSync('python3', ['-c',
           "import os, sys; print(os.getxattr(sys.argv[1], 'system.posix_acl_access').hex())", file], { encoding: 'utf8' })
