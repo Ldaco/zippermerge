@@ -21,6 +21,9 @@ const migrationReports = JSON.parse(
 const [landingSuggestion] = JSON.parse(
   readFileSync(new URL('fixtures/issue-duplicates-round10.json', import.meta.url), 'utf8'),
 );
+const round11Reports = JSON.parse(
+  readFileSync(new URL('fixtures/issue-duplicates-round11.json', import.meta.url), 'utf8'),
+);
 
 const rootFiles = ['CLAUDE.md', 'PROMPT.md', 'chat.sh', 'entry.sh', 'example.sh', 'other.mjs', 'other.sh', 'secondary.sh', 'worker.mjs'];
 
@@ -64,11 +67,11 @@ const bsdHardening = issue(159, '', {
   ].join('\r\n'),
 });
 
-function fixture(t, issues, comments = {}) {
+function fixture(t, issues, comments = {}, { files = rootFiles, treeStatus = 'complete' } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'zm-issue-duplicates-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = path.join(dir, 'state.json');
-  writeFileSync(state, JSON.stringify({ issues, comments, posts: [] }));
+  writeFileSync(state, JSON.stringify({ issues, comments, posts: [], treeLookups: 0 }));
   const mock = path.join(dir, 'gh.mjs');
   writeFileSync(mock, String.raw`
     import assert from 'node:assert/strict';
@@ -89,8 +92,15 @@ function fixture(t, issues, comments = {}) {
       }
       if (resource === ${JSON.stringify(`repos/${repo}/git/trees/HEAD`)}) {
         assert.deepEqual(args.slice(1), []);
-        const files = ${JSON.stringify(rootFiles)};
-        return JSON.stringify({ truncated: false, tree: files.map(path => ({ path, type: 'blob' })) });
+        data.treeLookups++;
+        writeFileSync(state, JSON.stringify(data));
+        const status = ${JSON.stringify(treeStatus)};
+        if (status === 'denied') {
+          const message = 'gh: Resource not accessible by integration (HTTP 403)';
+          throw Object.assign(new Error(message), { status: 1, stderr: message });
+        }
+        const files = ${JSON.stringify(files)};
+        return JSON.stringify({ truncated: status === 'truncated', tree: files.map(path => ({ path, type: 'blob' })) });
       }
       const match = /^(.*)\/(\d+)\/comments(\?per_page=100)?$/.exec(resource);
       assert.equal(match?.[1], endpoint, 'unexpected GitHub API endpoint: ' + resource);
@@ -113,6 +123,7 @@ function fixture(t, issues, comments = {}) {
   return {
     run: (...args) => spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, cli, repo, ...args], { encoding: 'utf8' }),
     posts: () => JSON.parse(readFileSync(state, 'utf8')).posts,
+    treeLookups: () => JSON.parse(readFileSync(state, 'utf8')).treeLookups,
   };
 }
 
@@ -136,6 +147,51 @@ test('finds #103 and #109 through a shared symbol in grouped fingerprints', (t) 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '#109 possible duplicate of #103 (dashboard/views/workspace.html:mqqueuerow)');
 });
+
+test('matches the CSS class fingerprint in historical #97', (t) => {
+  const report = round11Reports.find(({ number }) => number === 97);
+  assert.ok(report, 'missing original issue #97');
+  const { run, posts } = fixture(t, [[report, issue(180, 'dashboard/views/workspace.html:.tbl-th:contrast')]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#180 possible duplicate of #97 (dashboard/views/workspace.html:.tbl-th)');
+  assert.deepEqual(posts(), [{ number: 180, body: 'possible duplicate of #97' }]);
+});
+
+test('matches tracked extensionless root fingerprints across path spellings and ignores untracked topics', (t) => {
+  const { run, posts, treeLookups } = fixture(t, [[
+    issue(1, 'Makefile:check:first'),
+    issue(2, './Makefile:check:second'),
+    issue(3, 'coordinator:loop:first'),
+    issue(4, 'coordinator:loop:second'),
+  ]], {}, { files: [...rootFiles, 'Makefile'] });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (Makefile:check)');
+  assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }]);
+  assert.equal(treeLookups(), 1);
+});
+
+for (const treeStatus of ['denied', 'truncated']) {
+  test(`continues to historical #9 and #20 when root tree access is ${treeStatus}`, (t) => {
+    const originals = historicalIssues.filter(({ number }) => number === 9 || number === 20);
+    const { run, posts, treeLookups } = fixture(t, [[
+      issue(1, '', { body: '## Where\n`worker.mjs:12`, `other.mjs`' }),
+      issue(2, '', { body: '## Where\n`worker.mjs:48`, `other.mjs`' }),
+      issue(3, 'coordinator:loop:first'),
+      issue(4, 'coordinator:loop:second'),
+      ...originals,
+    ]], {}, { treeStatus, files: [] });
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '#20 possible duplicate of #9 (chat.sh:new)');
+    assert.deepEqual(posts(), [{ number: 20, body: 'possible duplicate of #9' }]);
+    assert.equal(treeLookups(), 1);
+    const warnings = result.stderr.trim().split(/\r?\n/);
+    assert.equal(warnings.length, 1, result.stderr);
+    assert.match(warnings[0], /tree|contents|root path/i);
+  });
+}
 
 test('keeps #10 as a candidate even when #9 shares the location', (t) => {
   const truncatedEntry = issue(10, 'chat.sh:new:head-truncation', {
@@ -369,6 +425,46 @@ test('keeps two line-backed dotted filenames from forming a symbol pair', (t) =>
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '');
   assert.deepEqual(posts(), []);
+});
+
+for (const [description, indent] of [['four spaces', '    '], ['a tab', '\t']]) {
+  test(`ignores a fingerprint in example code indented with ${description}`, (t) => {
+    const { run, posts } = fixture(t, [[
+      issue(1, 'chat.sh:new:old'),
+      issue(2, 'other.mjs:fix:old'),
+      issue(3, '', { body: [
+        '## Summary',
+        'Here is a template example.',
+        '',
+        indent + '<!-- zm-fp: chat.sh:new:sample -->',
+        '',
+        '## Where',
+        '`other.mjs:fix`.',
+      ].join('\n') }),
+    ]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '#3 possible duplicate of #2 (other.mjs:fix)');
+    assert.deepEqual(posts(), [{ number: 3, body: 'possible duplicate of #2' }]);
+  });
+}
+
+test('keeps the real Where after a comment opener inside multiline inline code', (t) => {
+  const { run, posts } = fixture(t, [[
+    issue(1, 'chat.sh:new:old'),
+    issue(2, '', { body: [
+      '## Summary',
+      'The documentation contains `the literal',
+      'opener <!-- in this example`.',
+      '',
+      '## Where',
+      '`chat.sh:new`.',
+    ].join('\n') }),
+  ]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (chat.sh:new)');
+  assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }]);
 });
 
 for (const [description, fence, exampleLine, close] of [
