@@ -77,9 +77,11 @@ Fingerprint symbols can include CSS selectors such as `.tbl-th` and custom prope
 
 The scan reports every pair of open issues that share a file and symbol. It compares file paths case-sensitively and symbols case-insensitively. It lists all shared locations on one line per pair using the newer issue's spelling. `--comment` posts `possible duplicate of #n` once on the higher-numbered issue for each pair. A reviewer decides whether to close an issue.
 
-The scanner reads issues in creation order and checks each issue's open state when it reads the page. Closing an issue on an earlier page therefore leaves later issues in place.
+The scanner reads open issues in creation order and follows GitHub's next-page links. Before posting, it checks existing comments using GitHub's GraphQL comment cursor. Closing an earlier issue or deleting an earlier comment preserves the continuation point.
 
-In `--comment` mode, a failed comment is reported with the issue number. The scan continues with the remaining pairs and exits with status 1 if any comment is still missing because of an error. A denied POST creates a local skip marker for that host, repository, and pair. The next run checks for an existing comment and otherwise skips the denied POST. After unlocking the conversation or changing permissions, remove the marker at the path printed by the CLI to retry. Rate limits and transient failures remain eligible on the next run. Set `ZM_ISSUE_DUPLICATES_STATE_DIR` to choose a persistent marker directory for scheduled runs.
+In `--comment` mode, a failed comment is reported with the issue number. The scan continues with the remaining pairs and exits with status 1 if any comment is still missing because of an error. A denied POST creates a local skip marker for that host, repository, and pair. The next run checks for an existing comment and otherwise skips the denied POST. After unlocking the conversation or changing permissions, remove the marker at the path printed by the CLI to retry. Set `ZM_ISSUE_DUPLICATES_STATE_DIR` to choose a persistent marker directory for scheduled runs.
+
+When GitHub signals a rate limit, the scanner prints a retry time and applies it to reads and writes for the rest of the scan. It still reports matches from pages already read. An incomplete issue list or deferred comment exits with status 1. Rerun after the printed time to finish the scan.
 
 The scan runs on demand and prints candidates for review by default. Issue #116 tracks enabling periodic runs after the owner chooses a host and cadence. For scheduled runs, run one scan at a time per repository and use `--comment` with an account that can post issue comments.
 

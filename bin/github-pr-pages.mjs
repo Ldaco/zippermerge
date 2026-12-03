@@ -5,14 +5,18 @@ export const PR_RATE_LIMIT_BACKOFF_MS = 15 * 60 * 1000;
 export const PR_RATE_LIMIT_HEADER = 'X-Zippermerge-Rate-Limit-Until';
 const RATE_LIMIT_RE = /rate[ -]limit|\bHTTP (?:403|429)\b|secondary|abuse/i;
 
-function splitResponse(stdout) {
+export function splitResponse(stdout) {
   const status = /^HTTP\/\S+ (\d{3})[^\r\n]*\r?\n/.exec(stdout);
   const boundary = status && /\r?\n\r?\n/.exec(stdout);
   const headers = new Map();
   if (!boundary) return { status: 0, headers, body: stdout };
   for (const line of stdout.slice(status[0].length, boundary.index).split(/\r?\n/)) {
     const colon = line.indexOf(':');
-    if (colon > 0) headers.set(line.slice(0, colon).toLowerCase(), line.slice(colon + 1).trim());
+    if (colon > 0) {
+      const key = line.slice(0, colon).toLowerCase();
+      const value = line.slice(colon + 1).trim();
+      headers.set(key, key === 'link' && headers.has(key) ? headers.get(key) + ', ' + value : value);
+    }
   }
   return { status: Number(status[1]), headers, body: stdout.slice(boundary.index + boundary[0].length) };
 }

@@ -129,6 +129,58 @@ function symbolToken(token, trackedPaths, namedByPreposition = false) {
     (token.value.startsWith('.') || !token.value.includes('.')));
 }
 
+const parentheticalLines = new RegExp(String.raw`^\s*\(\s*(?:~\s*|(?:near|around|about)\s+)?lines?\s+(${coordinates})\s*\)`, 'i');
+// A subject's own predicate can locate it: "returns at line" or "is applied
+// only at lines". An intervening object or subordinate clause ends this form.
+const affirmativeVerb = String.raw`(?:(?:is|are|was|were)\s+)?(?!(?:not|never|no)\b)[a-z]+(?:\s+only)?`;
+const locatedPredicate = new RegExp(String.raw`^\s+(?:${affirmativeVerb}\s+)?(?:at|on|near|around)\s+lines?\s+(${coordinates})(?=$|[\s),.;:])`, 'i');
+const failingPredicate = /^\s+(?:(?:silently|sometimes|unexpectedly)\s+)?(?:(?:drops?|swallows?|suppresses?|ignores?|discards?|loses?)\s+(?:errors?|exceptions?|failures?)|fails?|crash(?:es)?|hangs?|times?\s+out)\b/i;
+const nextMember = new RegExp('^' + coordinateSeparator, 'i');
+
+// A Where paragraph may first cite a file, then name a second affected
+// symbol in a sentence of its own. Never borrow the file's earlier line.
+function passageRecords(text, tokens, trackedPaths) {
+  const records = [];
+  let file;
+  let nextSubjectAt = -1;
+  const sentenceStart = (i) => i === 0 || (tokens[i - 1]?.kind === 'punct' && /^[.!?;]$/.test(tokens[i - 1].value));
+  for (const [i, token] of tokens.entries()) {
+    if (token.kind !== 'code') continue;
+    const previous = tokens[i - 1];
+    const startsSentence = sentenceStart(i);
+    const ref = token.ref;
+    // Bare slash-containing values can be MIME types or expressions. Carry
+    // an unlocated path forward only when the prose introduces it as a source.
+    const namesSource = startsSentence || (previous?.kind === 'word' &&
+      (/^(?:file|source|path|see)$/i.test(previous.value) ||
+       (sentenceStart(i - 1) && /^(?:in|at|from)$/i.test(previous.value))));
+    if (ref && (ref.line !== null || ref.symbol !== null || (namesSource && token.path.includes('/')) ||
+        trackedPaths.has(ref.file) === true)) {
+      file = fileEvidence(token.path, trackedPaths) === true ? ref.file : undefined;
+      nextSubjectAt = -1;
+      continue;
+    }
+    if (!startsSentence && token.start !== nextSubjectAt) continue;
+    const after = text.slice(token.end);
+    const location = parentheticalLines.exec(after) ?? locatedPredicate.exec(after);
+    if (file && symbolToken(token, trackedPaths, true) && (location || failingPredicate.test(after))) {
+      for (const line of location ? linesOf(location[1]) : [null]) records.push(record(file, token.value, line));
+      nextSubjectAt = -1;
+      if (location) {
+        const end = token.end + location[0].length;
+        const separator = nextMember.exec(text.slice(end));
+        if (separator) nextSubjectAt = end + separator[0].length;
+      }
+    } else if (ref && startsSentence && token.path.includes('.')) {
+      // A bare dotted atom opening another source description can itself be
+      // a filename. A property mentioned inside a sentence cannot reset it.
+      file = ref.file;
+      nextSubjectAt = -1;
+    }
+  }
+  return records;
+}
+
 function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCited) {
   const bound = new Map();
   const consumed = new Set();
@@ -305,6 +357,7 @@ export function issueRecords(body, trackedPaths = new Set()) {
   const markers = [];
   const where = [];
   const explicit = [];
+  const passage = [];
   const unverifiedFiles = new Set();
   const lineCited = new Set();
   let summary;
@@ -316,7 +369,10 @@ export function issueRecords(body, trackedPaths = new Set()) {
     const tokens = citationTokens(block);
     if (block.section === 'summary' && !summary) summary = summaryEvidence(block.text, tokens, trackedPaths);
     const records = paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCited);
-    if (block.section === 'where') where.push(...records);
+    if (block.section === 'where') {
+      where.push(...records);
+      passage.push(...passageRecords(block.text, tokens, trackedPaths));
+    }
     else explicit.push(...records.filter((r) => r.symbol));
   }
 
@@ -331,6 +387,7 @@ export function issueRecords(body, trackedPaths = new Set()) {
       selected.push(record(file, summary.subject.value));
     }
   }
+  selected.push(...passage);
 
   // Keep distinct line evidence. A line-backed spelling supersedes an
   // unlocated spelling of the same symbol without changing CLI match order.

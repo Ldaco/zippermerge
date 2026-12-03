@@ -1,4 +1,6 @@
 const fingerprint = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s<>]+:[^:\s<>]+:[^\s<>]+)[\t ]*-->[\t ]*$/;
+const underline = /^ {0,3}(?:=+|-+)[\t ]*$/;
+const thematicBreak = /^ {0,3}(?:(?:-[\t ]*){3,}|(?:\*[\t ]*){3,}|(?:_[\t ]*){3,})$/;
 
 function normalize(text) {
   return text.trim().replace(/[\t ]*\n[\t ]*/g, ' ');
@@ -26,11 +28,16 @@ function codeSpans(text) {
   return spans;
 }
 
-function* flush(state) {
+function takeParagraph(state) {
   const text = normalize(state.text);
+  const parts = state.parts;
+  if (text) parts.push(text);
   state.text = '';
-  state.afterHardBreak = false;
-  if (!text) return;
+  state.parts = [];
+  return parts;
+}
+
+function tokensOf(text) {
   const tokens = [];
   const spans = codeSpans(text);
   const plain = /([A-Za-z0-9_$]+)|(\s+)|[^\s]/yu;
@@ -46,7 +53,11 @@ function* flush(state) {
       if (!space) tokens.push({ kind: word ? 'word' : 'punct', value, start, end: plain.lastIndex });
     }
   }
-  yield { section: state.section, text, tokens };
+  return tokens;
+}
+
+function* flush(state) {
+  for (const text of takeParagraph(state)) yield { section: state.section, text, tokens: tokensOf(text) };
 }
 
 // Interpret indentation relative to the containing lists and quotes. Peeking at
@@ -67,7 +78,8 @@ function blockLine(raw, parents, literal) {
   let entered = false;
   if (!literal || left) {
     let marker;
-    while ((marker = /^ {0,3}(?:(>) ?|(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?! )| ))/.exec(content))) {
+    while (!thematicBreak.test(content) && !underline.test(content) &&
+        (marker = /^ {0,3}(?:(>) ?|(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?! )| ))/.exec(content))) {
       containers.push(marker[1] || marker[0].length);
       content = content.slice(marker[0].length);
       entered = true;
@@ -79,6 +91,7 @@ function blockLine(raw, parents, literal) {
   const heading = /^ {0,3}#{1,6}(?:[\t ]+(.*)|$)/.exec(content);
   return {
     containers, left, entered, fence, pre, heading, blank: !content.trim(),
+    underline: underline.test(content), thematicBreak: thematicBreak.test(content),
     indented: content.startsWith('    '), hardBreak: escapedAt(raw, raw.length) || / {2}$/.test(raw),
     text: content, marker: fingerprint.exec(raw)?.[1],
   };
@@ -102,14 +115,15 @@ function* prose(rows, state) {
     // the inline token has already consumed it along with its surrounding text.
     if (hardBreaks.has(inline.lastIndex)) {
       if (state.text.endsWith('\\')) state.text = state.text.slice(0, -1);
-      const continues = state.afterHardBreak || Boolean(state.text.trim());
-      yield* flush(state);
-      state.afterHardBreak = continues;
+      // Keep the complete Markdown paragraph available for a Setext underline.
+      const text = normalize(state.text);
+      if (text) state.parts.push(text);
+      state.text = '';
       inline.lastIndex++;
       continue;
     }
     const row = starts.get(inline.lastIndex);
-    if (row?.indented && !state.afterHardBreak && !state.text.trim()) {
+    if (row?.indented && !state.parts.length && !state.text.trim()) {
       inline.lastIndex += row.text.length + 1;
       continue;
     }
@@ -147,7 +161,7 @@ function* prose(rows, state) {
 
 export function* reportTokens(body) {
   const lines = body.split(/\r\n?|\n/);
-  const state = { section: '', text: '', comment: '', afterHardBreak: false };
+  const state = { section: '', text: '', comment: '', parts: [] };
   let containers = [];
   let literal = '';
   let i = 0;
@@ -174,10 +188,14 @@ export function* reportTokens(body) {
         if (closed) literal = '';
         continue;
       }
-      if (row.left || row.entered || row.fence || row.pre || row.blank || row.heading) yield* flush(state);
+      if (row.underline && !row.left && !row.entered && (state.parts.length || state.text.trim())) {
+        state.section = takeParagraph(state).join(' ').toLowerCase();
+        continue;
+      }
+      if (row.left || row.entered || row.fence || row.pre || row.blank || row.heading || row.thematicBreak) yield* flush(state);
       if (row.fence) literal = row.fence[1];
       if (row.pre && !/<\/pre>/i.test(row.text)) literal = 'pre';
-      if (row.fence || row.pre || row.blank) continue;
+      if (row.fence || row.pre || row.blank || row.thematicBreak) continue;
       if (row.heading) {
         yield* prose([{ text: row.heading[1] ?? '' }], state);
         state.section = normalize(state.text).replace(/(?:^|[\t ]+)#+$/, '').trim().toLowerCase();
@@ -190,7 +208,7 @@ export function* reportTokens(body) {
     while (i < lines.length) {
       const next = blockLine(lines[i], containers, false);
       // Ordinary prose may lazily continue a list item or quote without its prefix.
-      if (next.entered || next.fence || next.pre || next.blank || next.heading) break;
+      if (next.entered || next.fence || next.pre || next.blank || next.heading || next.underline || next.thematicBreak) break;
       rows.push(next);
       i++;
     }

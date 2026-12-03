@@ -1,35 +1,8 @@
-import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { issueRecords } from './issue-report.mjs';
-
-const pageSize = 100;
-const maxBodyCharacters = 65_536;
-// The extra code point lets the parser recognize a truncated last line. For
-// comments it distinguishes a complete duplicate notice from a longer message.
-const bodyPrefix = `(.body // "")[:${maxBodyCharacters + 1}]`;
-const issueProjection = `map({number, state, body: ${bodyPrefix}, isPullRequest: has("pull_request")})`;
-const commentProjection = `map(${bodyPrefix} | if length > ${maxBodyCharacters} then null else . end)`;
-// A JSON-escaped supplementary character can occupy 12 bytes. Reserve space
-// for 100 full bodies plus the few fields selected for each record.
-const maxPageBytes = pageSize * (12 * maxBodyCharacters + 1024);
-
-function github(...args) {
-  return execFileSync('gh', ['api', ...args], {
-    encoding: 'utf8', timeout: 60_000, maxBuffer: maxPageBytes, windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-}
-
-function* list(endpoint, projection) {
-  const separator = endpoint.includes('?') ? '&' : '?';
-  for (let page = 1; ; page++) {
-    const items = JSON.parse(github(`${endpoint}${separator}per_page=${pageSize}&page=${page}`, '--jq', projection));
-    yield* items;
-    if (items.length < pageSize) return;
-  }
-}
+import { commentBodies, github, maxBodyCharacters, openIssues } from './issue-scan-api.mjs';
 
 function boundedBody(body) {
   if (body.length <= maxBodyCharacters) return body;
@@ -54,11 +27,12 @@ function repositoryPaths(repo) {
     has(path) {
       if (!files) {
         try {
-          const { tree, truncated } = JSON.parse(github(`repos/${repo}/git/trees/HEAD`));
+          const { tree, truncated } = github(`repos/${repo}/git/trees/HEAD`).data;
           files = new Set(tree.filter((entry) => entry.type === 'blob').map((entry) => entry.path));
           complete = truncated === false;
-        } catch {
+        } catch (error) {
           // Issues access can be granted without permission to read repository contents.
+          if (error.retryAt) process.exitCode = 1;
           files = new Set();
         }
         if (!complete) console.warn(`Incomplete or unavailable root tree for ${repo}. Continuing with available citation evidence.`);
@@ -78,32 +52,15 @@ function denialDirectory(repo) {
   return join(stateRoot, encodeURIComponent(`${host}/${repo}`.toLowerCase()));
 }
 
-function failureMessage(error) {
-  return error.stderr?.trim() || error.message;
-}
-
-function deniedPost(error) {
-  const response = String(error.stdout ?? '');
-  const [headers, ...body] = response.split(/\r?\n\r?\n/);
-  const message = [failureMessage(error), ...body].join('\n');
-  const status = /^HTTP\/\S+ (\d{3})\b/.exec(headers)?.[1] ?? /\bHTTP (\d{3})\b/.exec(message)?.[1];
-  // GitHub also returns 403 for rate limits. An explicit retry signal takes
-  // precedence over the status when deciding whether to remember this pair.
-  if (/^(?:retry-after:|x-ratelimit-remaining:\s*0\s*$)/im.test(headers) ||
-      /rate[ -]?limit|abuse detection|temporarily blocked/i.test(message)) return false;
-  return status === '403' || status === '410' || status === '423' ||
-    (status === '422' && /\blocked\b/i.test(message));
-}
-
-function postMissingComments(endpoint, number, missing, directory) {
-  const comments = `${endpoint}/${number}/comments`;
+function postMissingComments(repo, number, missing, directory) {
+  const comments = `repos/${repo}/issues/${number}/comments`;
   try {
-    for (const body of list(comments, commentProjection)) {
+    for (const body of commentBodies(repo, number)) {
       missing.delete(body?.trim());
       if (!missing.size) return;
     }
   } catch (error) {
-    console.error(`Could not read comments on #${number}: ${failureMessage(error)}`);
+    console.error(`Could not read comments on #${number}: ${error.message}`);
     process.exitCode = 1;
     return;
   }
@@ -116,11 +73,11 @@ function postMissingComments(endpoint, number, missing, directory) {
       continue;
     }
     try {
-      github(comments, '--method', 'POST', '-f', `body=${message}`, '--include');
+      github(comments, '--method', 'POST', '-f', `body=${message}`);
     } catch (error) {
-      console.error(`Could not comment on #${number} for #${earlier}: ${failureMessage(error)}`);
+      console.error(`Could not comment on #${number} for #${earlier}: ${error.message}`);
       process.exitCode = 1;
-      if (deniedPost(error)) {
+      if (error.denied) {
         try {
           mkdirSync(directory, { recursive: true, mode: 0o700 });
           // One empty file per pair avoids lost updates between scanner runs.
@@ -135,24 +92,26 @@ function postMissingComments(endpoint, number, missing, directory) {
 }
 
 function scan(repo, comment) {
-  const endpoint = `repos/${repo}/issues`;
-  // Closing or reopening an issue does not change its position in this list.
-  // Apply the open-state filter after fetching each creation-ordered page.
-  const issues = list(`${endpoint}?state=all&sort=created&direction=asc`, issueProjection);
   const trackedPaths = repositoryPaths(repo);
   const directory = comment && denialDirectory(repo);
   // Retain only match records across pages. Sorting these preserves output and
   // comment order even when a later page contains an earlier issue number.
   const reports = new Map();
-  for (const { number, body, state, isPullRequest } of issues) {
-    if (state !== 'open' || isPullRequest || reports.has(number)) continue;
-    const locations = new Map();
-    for (const { file, symbol } of issueRecords(boundedBody(body ?? ''), trackedPaths)) {
-      const key = `${file}:${symbol.toLowerCase()}`;
-      if (!locations.has(key)) locations.set(key, `${file}:${symbol}`);
+  try {
+    for (const { number, body, state, isPullRequest } of openIssues(repo)) {
+      if (state !== 'open' || isPullRequest || reports.has(number)) continue;
+      const locations = new Map();
+      for (const { file, symbol } of issueRecords(boundedBody(body ?? ''), trackedPaths)) {
+        const key = `${file}:${symbol.toLowerCase()}`;
+        if (!locations.has(key)) locations.set(key, `${file}:${symbol}`);
+      }
+      // Parsed filenames and symbols can be substrings backed by the full body.
+      reports.set(number, locations.size ? structuredClone(locations) : locations);
     }
-    // Parsed filenames and symbols can be substrings backed by the full body.
-    reports.set(number, locations.size ? structuredClone(locations) : locations);
+  } catch (error) {
+    console.error(`Issue scan incomplete: ${error.message}`);
+    process.exitCode = 1;
+    comment = false;
   }
   const issuesByLocation = new Map();
   for (const [number, locations] of [...reports].sort(([a], [b]) => a - b)) {
@@ -175,7 +134,7 @@ function scan(repo, comment) {
       messages.set(message, earlier);
     }
 
-    if (comment && messages.size) postMissingComments(endpoint, number, messages, directory);
+    if (comment && messages.size) postMissingComments(repo, number, messages, directory);
   }
 }
 
@@ -187,7 +146,7 @@ if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || options.length > 1 || (options.len
   try {
     scan(repo, options[0] === '--comment');
   } catch (error) {
-    console.error(`Issue duplicate scan failed: ${failureMessage(error)}`);
+    console.error(`Issue duplicate scan failed: ${error.message}`);
     process.exitCode = 1;
   }
 }
