@@ -124,6 +124,21 @@ test('a plain linked source coordinate remains one citation at its visible offse
   ]);
 });
 
+test('a plain linked source path can take its line range from after the destination', () => {
+  const [block] = reportTokens('## Where\n<!-- template\n\nend --> `render` in [src/a.mjs](other.mjs) lines 12–15');
+  assert.equal(block.text, '`render` in src/a.mjs lines 12–15');
+  const [symbol, file] = block.tokens.filter(({ kind }) => kind === 'code');
+  assert.equal(symbol.value, 'render');
+  assert.equal(file?.value, 'src/a.mjs');
+  assert.equal(block.text.slice(file.end), ' lines 12–15');
+});
+
+test('adjacent linked code spans remain separate after hidden destinations are removed', () => {
+  const [block] = reportTokens('[`one`](first)[`two`](second)');
+  assert.deepEqual(block.tokens.map(({ kind, value, start, end }) => [kind, value, block.text.slice(start, end)]),
+    [['code', 'one', '`one`'], ['code', 'two', '`two`']]);
+});
+
 for (const text of [
   '\\[`source`](other.mjs)', '[`source`](unclosed', '`[source](destination)`',
 ]) {
