@@ -215,12 +215,14 @@ function fixture(t, issues, comments = {}, {
         const projection = flags[flags.indexOf('--jq') + 1];
         for (const field of ['pageInfo', 'bodies', '65537']) assert.ok(projection.includes(field), field);
         const number = Number(fields.number);
+        const targetIssue = data.issues.flat().find(row => row.number === number);
         const commentPages = data.comments[number] ?? [[]];
         const all = commentPages.flat();
         const prior = fields.cursor && continuations.get(fields.cursor);
         if (fields.cursor) assert.equal(prior?.issue, number, 'use the exact previous endCursor for this issue');
         const page = prior ? prior.page + 1 : 1;
         const event = attempt('GET', number, page);
+        if (event?.closeIssue) targetIssue.state = 'closed';
         data.pages.push([endpoint + '/' + number + '/comments', page]);
         if (event?.responseBody) {
           writeFileSync(state, JSON.stringify(data));
@@ -237,9 +239,11 @@ function fixture(t, issues, comments = {}, {
         if (endCursor) continuations.set(endCursor, { issue: number, anchor: lastId, page });
         const bodies = batch.map(({ body }) => Array.from(body ?? '').length > 65_536 ? null : body);
         const hasNextPage = start + batch.length < all.length;
+        const payload = { pageInfo: { hasNextPage, endCursor }, bodies };
+        if (/\bstate\b/.test(fields.query) && /\bstate\b/.test(projection)) payload.state = targetIssue.state.toUpperCase();
         deleteFirstComment(number, page);
         writeFileSync(state, JSON.stringify(data));
-        return response(JSON.stringify({ pageInfo: { hasNextPage, endCursor }, bodies }), '', '200 OK', event?.extraHeaders);
+        return response(JSON.stringify(payload), '', '200 OK', event?.extraHeaders);
       }
       function deleteFirstComment(number, page) {
         if (page === 1 && number === ${JSON.stringify(deleteCommentAfterPageOne ?? null)}) {
@@ -248,6 +252,16 @@ function fixture(t, issues, comments = {}, {
             if (index !== -1) batch.splice(index, 1);
           }
         }
+      }
+      const issueMatch = /^(.*)\/(\d+)$/.exec(resource);
+      if (issueMatch?.[1] === endpoint) {
+        assert.ok(include, 'target-state reads need rate-limit headers');
+        assert.deepEqual(flags, ['--jq', '{state}']);
+        const number = Number(issueMatch[2]);
+        const priorChecks = data.attempts.filter(([verb, target]) => verb === 'STATE' && target === number).length;
+        const event = attempt('STATE', number, priorChecks + 1);
+        const targetIssue = data.issues.flat().find(row => row.number === number);
+        return response(JSON.stringify(event?.responseBody ?? { state: targetIssue.state }), '', '200 OK', event?.extraHeaders);
       }
       const match = /^(.*)\/(\d+)\/comments$/.exec(resource);
       assert.equal(match?.[1], endpoint, 'unexpected GitHub API endpoint: ' + resource);
@@ -268,6 +282,7 @@ function fixture(t, issues, comments = {}, {
       const batches = data.comments[number] ??= [[]];
       batches.at(-1).push({ ...comment, id: (batches.flat().at(-1)?.id ?? 0) + 1 });
       data.posts.push({ number, ...comment });
+      if (event?.closeIssue) data.issues.flat().find(row => row.number === number).state = 'closed';
       writeFileSync(state, JSON.stringify(data));
       return response(JSON.stringify(comment), '', '201 Created', event?.extraHeaders);
     };
@@ -283,6 +298,7 @@ function fixture(t, issues, comments = {}, {
     pages: () => readState().pages,
     issueStates: () => readState().issueStates,
     attempts: verb => readState().attempts.filter(([method]) => method === verb).map(([, number, value]) => [number, value]),
+    calls: () => readState().calls,
     callsAfterSignal: () => { const data = readState(); return data.calls.slice(data.eventAt); },
     advance: ms => { const data = readState(); data.clock += ms; writeFileSync(state, JSON.stringify(data)); },
     reopen: number => {
@@ -1065,13 +1081,48 @@ test('deleting comment 1 after page one does not hide the existing notice at com
   assert.deepEqual(posts(), []);
 });
 
-test('finds the shared Where symbol in original #39 and #126', (t) => {
-  const originals = round12Reports.filter(({ number }) => [39, 126].includes(number)).map(row => ({ ...row, state: 'open' }));
-  const { run, posts } = fixture(t, [originals]);
+for (const wording of ['original', 'symbol first']) {
+  test(`finds the shared Where symbol in #39 and #126 with the ${wording} wording`, (t) => {
+    const originals = round12Reports.filter(({ number }) => [39, 126].includes(number)).map(row => ({ ...row, state: 'open' }));
+    if (wording === 'symbol first') {
+      const report = originals.find(row => row.number === 126);
+      const before = 'The first error goes to `prState.error`';
+      assert.ok(report.body.includes(before));
+      report.body = report.body.replace(before, '`prState.error` holds the first error');
+    }
+    const { run, posts } = fixture(t, [originals]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '#126 possible duplicate of #39 (dashboard/server.mjs:refreshMqMerged)');
+    assert.deepEqual(posts(), [{ number: 126, body: 'possible duplicate of #39' }]);
+  });
+}
+
+const captureLink = '[`bin/capture.mjs:95-114`](https://github.com/acme/widgets/blob/main/bin/capture.mjs#L95-L114)';
+for (const [order, citation] of [['file first', `${captureLink} (\`redact\`)`], ['symbol first', `\`redact\` in ${captureLink}`]]) {
+  test(`matches historical #27 to the visible file in a Markdown link, ${order}`, (t) => {
+    const original = round12Reports.find(row => row.number === 27);
+    const otherLink = captureLink.replace('`bin/capture.mjs:95-114`', '`other.mjs:95-114`');
+    const { run, posts } = fixture(t, [[
+      { ...original, state: 'open' }, issue(180, '', { body: `## Where\n${citation}.` }),
+      issue(181, '', { body: `## Where\n\`redact\` in ${otherLink}.` }),
+    ]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '#180 possible duplicate of #27 (bin/capture.mjs:redact)');
+    assert.deepEqual(posts(), [{ number: 180, body: 'possible duplicate of #27' }]);
+  });
+}
+
+test('matches inferSlug at the parenthesized line range in original #124', (t) => {
+  const original = round12Reports.find(row => row.number === 124);
+  const { run, posts } = fixture(t, [[
+    { ...original, state: 'open' }, issue(180, 'bin/guard.mjs:inferSlug:repeat'), issue(181, 'bin/capture.mjs:inferSlug:other-file'),
+  ]]);
   const result = run('--comment');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), '#126 possible duplicate of #39 (dashboard/server.mjs:refreshMqMerged)');
-  assert.deepEqual(posts(), [{ number: 126, body: 'possible duplicate of #39' }]);
+  assert.equal(result.stdout.trim(), '#180 possible duplicate of #124 (bin/guard.mjs:inferSlug)');
+  assert.deepEqual(posts(), [{ number: 180, body: 'possible duplicate of #124' }]);
 });
 
 test('matches #27 and #138 with setext Summary and Where headings', (t) => {
@@ -1094,6 +1145,85 @@ const bothFindings = [
   '#4 possible duplicate of #3 (other.mjs:scan)',
 ];
 const laterPost = { number: 4, body: 'possible duplicate of #3' };
+
+test('an issue that closes between issue-list pages still appears in findings but receives no comment', (t) => {
+  const others = Array.from({ length: 99 }, (_, i) => ({ number: i + 5, state: 'open', body: '' }));
+  const { run, posts, attempts } = fixture(t, [[...twoPairs[0], ...others]], {}, { closeAfterPageOne: 2 });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), bothFindings);
+  assert.deepEqual(posts(), [laterPost]);
+  assert.deepEqual(attempts('POST'), [[4, 3]]);
+});
+
+test('a closed state on the second comment page stops posting to that issue', (t) => {
+  const firstPage = Array.from({ length: 100 }, (_, i) => ({ body: `Comment ${i + 1}` }));
+  const { run, posts, attempts } = fixture(t, twoPairs, { 2: [firstPage, [{ body: 'Last comment' }]] }, {
+    failures: [{ verb: 'GET', number: 2, value: 2, remaining: 1, success: true, closeIssue: true }],
+  });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), bothFindings);
+  assert.deepEqual(attempts('GET'), [[2, 1], [2, 2], [4, 1]]);
+  assert.deepEqual(attempts('STATE'), [[4, 1]]);
+  assert.deepEqual(posts(), [laterPost]);
+});
+
+test('rechecks the target before each POST when the first successful notice is followed by closure', (t) => {
+  const { run, calls, posts, attempts } = fixture(t, [[
+    issue(1, 'worker.mjs:first:a'), issue(2, 'worker.mjs:second:b'), issue(3, 'other.mjs:scan:c'),
+    issue(4, 'worker.mjs:first+second:both'), issue(5, 'other.mjs:scan:last'),
+  ]], {}, { failures: [{ verb: 'POST', number: 4, value: 1, remaining: 1, success: true, closeIssue: true }] });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#4 possible duplicate of #1 (worker.mjs:first)', '#4 possible duplicate of #2 (worker.mjs:second)',
+    '#5 possible duplicate of #3 (other.mjs:scan)',
+  ]);
+  const target = `repos/${repo}/issues/4`;
+  const requests = calls();
+  assert.deepEqual(requests.filter(call => call === target || call === `${target}/comments`), [target, `${target}/comments`, target]);
+  for (const [i, call] of requests.entries()) {
+    if (call.endsWith('/comments')) assert.equal(requests[i - 1], call.replace(/\/comments$/, ''));
+  }
+  assert.deepEqual(attempts('POST'), [[4, 1], [5, 3]]);
+  assert.deepEqual(posts(), [{ number: 4, body: 'possible duplicate of #1' }, { number: 5, body: 'possible duplicate of #3' }]);
+});
+
+for (const [description, event] of [
+  ['a failed request', { message: 'gh: Service Unavailable (HTTP 503)' }],
+  ['a missing state', { success: true, responseBody: {} }],
+  ['an unknown state', { success: true, responseBody: { state: 'archived' } }],
+]) {
+  test(`a live target check with ${description} skips that write and continues with unrelated matches`, (t) => {
+    const { run, attempts, posts } = fixture(t, twoPairs, {}, {
+      failures: [{ verb: 'STATE', number: 2, value: 1, remaining: 1, ...event }],
+    });
+    const first = run('--comment');
+    assert.equal(first.status, 1, first.stderr);
+    assert.match(first.stderr, /#2\b/);
+    assert.deepEqual(first.stdout.trim().split(/\r?\n/), bothFindings);
+    assert.deepEqual(attempts('POST'), [[4, 3]]);
+    assert.deepEqual(posts(), [laterPost]);
+    const second = run('--comment');
+    assert.equal(second.status, 0, second.stderr);
+    assert.deepEqual(posts(), [laterPost, { number: 2, body: 'possible duplicate of #1' }]);
+  });
+}
+
+for (const [description, stateFields] of [['missing', {}], ['unknown', { state: 'ARCHIVED' }]]) {
+  test(`a ${description} GraphQL issue state cannot authorize a target write`, (t) => {
+    const responseBody = { ...stateFields, pageInfo: { hasNextPage: false, endCursor: null }, bodies: [] };
+    const { run, posts, attempts } = fixture(t, twoPairs, {}, {
+      failures: [{ verb: 'GET', number: 2, value: 1, remaining: 1, success: true, responseBody }],
+    });
+    const result = run('--comment');
+    assert.equal(result.status, 1, result.stderr);
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/), bothFindings);
+    assert.deepEqual(attempts('POST'), [[4, 3]]);
+    assert.deepEqual(posts(), [laterPost]);
+  });
+}
 
 test('partial GraphQL comment data cannot authorize a new comment on that issue', (t) => {
   const { run, posts } = fixture(t, twoPairs, {}, { partialCommentsOn: 2 });
@@ -1164,6 +1294,7 @@ for (const [description, verb, message, headers] of [
   ['colorized gh response', 'POST', 'gh: Forbidden (HTTP 403)',
     '\x1b[1mHTTP/2.0 403 Forbidden\x1b[0m\r\nRetry-After: 60\r\n\r\n{}'],
   ['read Retry-After', 'GET', 'gh: Too Many Requests (HTTP 429)', 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n{}'],
+  ['live target-state Retry-After', 'STATE', 'gh: Too Many Requests (HTTP 429)', 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n{}'],
   ['exhausted primary quota', 'POST', 'gh: Forbidden (HTTP 403)', `HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: ${primaryReset}\r\n\r\n{}`],
   ['a secondary limit on a read', 'GET', 'gh: Forbidden (HTTP 403)',
     'HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 12\r\n\r\n{"message":"You have exceeded a secondary rate limit."}'],

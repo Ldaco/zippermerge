@@ -100,3 +100,34 @@ for (const [name, lines, section] of [
     assert.deepEqual(evidence(['## Actual', ...lines, '`live.mjs:fix`']), [section + ' `live.mjs:fix`']);
   });
 }
+
+for (const [name, linked, shown] of [
+  ['file before symbol', '[`src/a.mjs:12`](https://host/other.mjs#L80) (`render`)', '`src/a.mjs:12` (`render`)'],
+  ['file after symbol and before external lines', '`render` in [`src/a.mjs`](tree/(group)/other) lines 12–15', '`render` in `src/a.mjs` lines 12–15'],
+  ['link title and nested path brackets', '[`src/[slug]/a.mjs:12`](<other path> "ignore `bad.mjs:fake` )") (`run`)', '`src/[slug]/a.mjs:12` (`run`)'],
+  ['escaped destination parenthesis', '[`render`](path/a\\)b) at `src/a.mjs:12`', '`render` at `src/a.mjs:12`'],
+  ['plain prose label in a Summary prefix', 'Since [#50](elsewhere "`bad.mjs:fake`"), `render` stalls.', 'Since #50, `render` stalls.'],
+  ['link title contains comment opener', '[docs](url "<!-- literal") and `real`', 'docs and `real`'],
+  ['mixed prose and code in label', '[see `render`](other) here', 'see `render` here'],
+]) {
+  test(`source links retain visible offsets: ${name}`, () => {
+    assert.deepEqual([...reportTokens(linked)], [...reportTokens(shown)]);
+  });
+}
+
+test('a plain linked source coordinate remains one citation at its visible offsets', () => {
+  const [block] = reportTokens('See [src/a.mjs#L12-L15](other.mjs#L80) (`render`)');
+  assert.equal(block.text, 'See src/a.mjs#L12-L15 (`render`)');
+  assert.deepEqual(block.tokens.filter(({ kind }) => kind === 'code').map(({ value, start, end }) =>
+    [value, block.text.slice(start, end)]), [
+    ['src/a.mjs#L12-L15', 'src/a.mjs#L12-L15'], ['render', '`render`'],
+  ]);
+});
+
+for (const text of [
+  '\\[`source`](other.mjs)', '[`source`](unclosed', '`[source](destination)`',
+]) {
+  test(`leaves literal or malformed link syntax intact: ${text}`, () => {
+    assert.equal([...reportTokens(text)][0].text, text);
+  });
+}

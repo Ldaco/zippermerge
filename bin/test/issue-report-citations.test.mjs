@@ -139,6 +139,14 @@ for (const [label, passage, expected] of [
   ['a line belonging to a new sentence', '`a.mjs:4` handles input. `refresh` runs. The error is at line 12.', []],
   ['incidental value', '`a.mjs:4` handles input. The result is `unknown` (line 12).', []],
   ['incidental line in the same sentence', '`a.mjs:4` handles input. `read` mentions a separate process that returns at line 12.', []],
+  ['next step has its own local range', '`a.mjs:4` handles input, then `lookup` (lines 11–14) selects an owner.',
+    [cite('a.mjs', 'lookup', '11-14')]],
+  ['then begins a sentence', '`a.mjs:4` handles input. Then `lookup` (line 11) selects an owner.',
+    [cite('a.mjs', 'lookup', '11')]],
+  ['then with intervening words', '`a.mjs:4` handles input, then the log displays `value` (line 11).', []],
+  ['then without the attached line', '`a.mjs:4` handles input, then `lookup` returns at line 11.', []],
+  ['incidental then', '`a.mjs:4` handles input. Back then `value` (line 11) was optional.', []],
+  ['quoted then', '`a.mjs:4` prints `then` before `value` (line 11).', []],
 ]) {
   test(`Where passage file context (${label})`, () => {
     assert.deepEqual(issueRecords(where(passage)), expected);
@@ -149,3 +157,29 @@ test('passage additions retain a separately corroborated opening Summary subject
   const body = '## Summary\n`write` loses a record.\n\n## Where\n`a.mjs:4` handles input. `retry` (line 11) reports a failure.';
   assert.deepEqual(issueRecords(body), [cite('a.mjs', 'write'), cite('a.mjs', 'retry', '11')]);
 });
+
+const unknownTree = { has: () => undefined };
+for (const [label, body, paths, expected] of [
+  ['absent property preserves the file', where('`src/service.mjs:4` reads input. `state.error` stores details. `refresh` drops errors.'),
+    new Set(), [cite('src/service.mjs', 'refresh')]],
+  ['unknown property preserves the file', where('`src/service.mjs:4` reads input. `state.error` stores details. `refresh` drops errors.'),
+    unknownTree, [cite('src/service.mjs', 'refresh')]],
+  ['tracked dotted filename replaces the file', where('`src/service.mjs:4` reads input. `state.error` stores details. `refresh` drops errors.'),
+    new Set(['state.error']), [cite('state.error', 'refresh')]],
+  ['absent property cannot supply an adjacent file', where('`state.error` (`refresh`).'), new Set(), []],
+  ['unknown property cannot supply an in-binding file', where('`refresh` in `state.error`.'), unknownTree, []],
+  ['absent property cannot supply a Summary file', '## Summary\n`refresh` stalls.\n\n## Where\n`state.error` stores details.', new Set(), []],
+  ['absent property does not add a second Summary file', '## Summary\n`refresh` stalls.\n\n## Where\n`src/service.mjs:4` reads `state.error`.',
+    new Set(), [cite('src/service.mjs', 'refresh')]],
+  ['absent property cannot invent a command file', '## Summary\n`state.error refresh` fails.', new Set(), []],
+  ['bare command file corroborated by a citation', '## Summary\n`worker.mjs refresh` fails.\n\n## Where\n`worker.mjs:4`.',
+    unknownTree, [cite('worker.mjs', 'refresh')]],
+  ['explicit relative path supplies the file', where('`refresh` in `./state.error`.'), new Set(), [cite('state.error', 'refresh')]],
+  ['line-backed dotted filename supplies the file', where('`refresh` in `state.error:12`.'), new Set(), [cite('state.error', 'refresh', '12')]],
+  ['compact citation supplies the file', where('`state.error:refresh`.'), new Set(), [cite('state.error', 'refresh')]],
+  ['explicit marker supplies the file', '<!-- zm-fp: state.error:refresh:details -->', new Set(), [cite('state.error', 'refresh')]],
+]) {
+  test(`bare dotted name (${label})`, () => {
+    assert.deepEqual(issueRecords(body, paths), expected);
+  });
+}

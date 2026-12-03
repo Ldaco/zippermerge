@@ -138,7 +138,7 @@ const expected = new Map([
   [117, [record('.github/pull_request_template.md', 'pr-template')]],
   [118, [capture('heavy-run-lock')]],
   [119, [chat('new-marker'), chat('new')]],
-  [124, []],
+  [124, [guard('inferSlug', '203-204')]],
   [125, [capture('SLUG_RE', '294'), capture('SLUG_RE', '327')]],
   [126, [server('refreshMqMerged', '1347')]],
   [127, [chat('warn_overlaps', '122-138')]],
@@ -264,7 +264,12 @@ for (const [older, newer, shared] of [
 
 const grouped = '(`CI_RANK`, `landingRank`, `landingSuggestion`)';
 const atcPositions = '`dashboard/views/atc.html:186`, `:292–323`, `:325–339` (`openPr`, `drawSequence`, `drawLanded`)';
+const linkedCapture = '[`bin/capture.mjs:95-114`](https://example.org/src/capture.mjs#L95-L114)';
+const originalProperty = 'The first error goes to `prState.error` (line 771).';
+const reorderedProperty = '`prState.error` holds the first error (line 771).';
 for (const [number, label, before, after] of [
+  [27, 'linked filename first', '`bin/capture.mjs:95-114` (`redact`)', linkedCapture + ' (`redact`)'],
+  [27, 'linked filename last', '`bin/capture.mjs:95-114` (`redact`)', '`redact` in ' + linkedCapture],
   [36, 'group order', grouped, '(`landingSuggestion`, `CI_RANK`, `landingRank`)'],
   [36, 'final conjunction', grouped, '(`CI_RANK`, `landingRank`, and `landingSuggestion`)'],
   [36, 'soft-wrapped group', grouped, '(`CI_RANK`,\n `landingRank`,\n `landingSuggestion`)'],
@@ -275,6 +280,8 @@ for (const [number, label, before, after] of [
     '`dashboard/views/atc.html:325–339`, `:186`, `:292–323` (`drawLanded`, `openPr`, `drawSequence`)'],
   [82, 'soft-wrapped range list', '`:263–273`, `:305–309`', '`:263–273`,\n`:305–309`'],
   [134, 'soft-wrapped conjunction', '`REPO` and `REPO_COMMON`', '`REPO` and\n`REPO_COMMON`'],
+  [124, 'soft-wrapped then clause', 'then `inferSlug` (lines 203-204)', 'then\n`inferSlug` (lines 203–204)'],
+  [126, 'sentence-initial property', originalProperty, reorderedProperty],
 ]) {
   test(`#${number} keeps its records with a different ${label}`, () => {
     const { body } = reports.find((report) => report.number === number);
@@ -282,6 +289,20 @@ for (const [number, label, before, after] of [
     assert.deepEqual(sorted(issueRecords(body.replace(before, after))), sorted(expected.get(number)));
   });
 }
+
+test('reordering the property sentence in #126 preserves the shared #39 location', () => {
+  const older = reports.find((r) => r.number === 39).body;
+  const newer = reports.find((r) => r.number === 126).body;
+  assert.ok(newer.includes(originalProperty));
+  const shared = (a, b) => a.file === b.file && a.symbol === b.symbol;
+  for (const paths of [new Set(), { has: () => undefined }]) {
+    const earlier = issueRecords(older, paths);
+    for (const body of [newer, newer.replace(originalProperty, reorderedProperty)]) {
+      assert.deepEqual(issueRecords(body, paths).filter((r) => earlier.some((other) => shared(r, other))),
+        [server('refreshMqMerged', '1347')]);
+    }
+  }
+});
 
 test('#36 preserves distinct line evidence while coalescing repeated citations and the fingerprint', () => {
   const { body } = reports.find((report) => report.number === 36);
