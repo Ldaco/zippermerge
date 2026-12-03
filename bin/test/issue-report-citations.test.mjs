@@ -26,6 +26,24 @@ for (const [name, text, expected] of [
     ['REPO', 'ROOT', 'REPO_COMMON'].map((s) => cite('bin/config.mjs', s, '45-48'))],
   ['adjacent oriented pairs', '`a.mjs:1`: `first`, `second` @ `b.mjs:2`.',
     [cite('a.mjs', 'first', '1'), cite('b.mjs', 'second', '2')]],
+  ['coordinated symbols before in', '`first` and `second` in `a.mjs:8`.',
+    [cite('a.mjs', 'first', '8'), cite('a.mjs', 'second', '8')]],
+  ['coordinated symbols before at', '`second`, `first`, and\n`third` at `a.mjs:8,12,20`.',
+    [cite('a.mjs', 'second', '8'), cite('a.mjs', 'first', '12'), cite('a.mjs', 'third', '20')]],
+  ['coordinated symbols before parentheses', '`first`, `second` (`a.mjs:8`).',
+    [cite('a.mjs', 'first', '8'), cite('a.mjs', 'second', '8')]],
+  ['adjacent groups in opposite orientations', '`a.mjs:1`: `first`, `second` and `third` @ `b.mjs:2`.',
+    [cite('a.mjs', 'first', '1'), cite('b.mjs', 'second', '2'), cite('b.mjs', 'third', '2')]],
+  ['separate preposed groups', '`one` and `two` in `a.mjs:1`; `three` and `four` in `b.mjs:2`.',
+    [cite('a.mjs', 'one', '1'), cite('a.mjs', 'two', '1'), cite('b.mjs', 'three', '2'), cite('b.mjs', 'four', '2')]],
+  ['prose interrupts a preposed list', '`first` is mentioned elsewhere. `second` in `b.mjs:2`.',
+    [cite('b.mjs', 'second', '2')]],
+  ['enclosing function around a quoted expression', '`a.mjs:11` (`items.slice(0, 6)` in `shapeItems`).',
+    [cite('a.mjs', 'shapeItems', '11')]],
+  ['enclosing function after a soft wrap', '`a.mjs:11` (`items.slice(0, 6)`\nin `shapeItems`).',
+    [cite('a.mjs', 'shapeItems', '11')]],
+  ['unrelated discussion in parentheses', '`a.mjs:11` (`items.slice(0, 6)` is compared with `shapeItems`).', []],
+  ['a second file is not an enclosing symbol', '`a.mjs:11` (`items.slice(0, 6)` in `lib/b.mjs:12`).', []],
   ['trailing description in parentheses', '`ui.mjs:12` (`open`, `draw`; see `other` for details).',
     ['open', 'draw'].map((s) => cite('ui.mjs', s, '12'))],
   ['CSS class', '`.tbl-th` in `dashboard/views/atc.html:208`', [cite(atc, '.tbl-th', '208')]],
@@ -54,3 +72,17 @@ test('a compact citation keeps every explicitly listed line', () => {
   assert.deepEqual(issueRecords(where('`ui.html:.tabs:2,5-7,9`')),
     ['2', '5-7', '9'].map((line) => cite('ui.html', '.tabs', line)));
 });
+
+for (const [label, summary, files, expected] of [
+  ['Since an issue', 'Since #50, `render` stalls.', '`src/ui.mjs:12`', [cite('src/ui.mjs', 'render')]],
+  ['After a PR', 'After PR #50,\n`render` stalls.', '`src/ui.mjs:12`', [cite('src/ui.mjs', 'render')]],
+  ['two Where files', 'Since #50, `render` stalls.', '`a.mjs:1` and `b.mjs:2`', []],
+  ['an earlier sentence', 'We tested the fix. Since #50, `render` stalls.', '`src/ui.mjs:12`', []],
+  ['an incidental citation', 'Since #50, the logs mention `render`.', '`src/ui.mjs:12`', []],
+  ['unrelated opening prose', 'Since the examples mention `render`, startup stalls.', '`src/ui.mjs:12`', []],
+  ['a setup command', 'Since #50, `src/ui.mjs render` loads the example.', '`src/ui.mjs:12`', []],
+]) {
+  test(`Summary subject after a reference (${label})`, () => {
+    assert.deepEqual(issueRecords(`## Summary\n${summary}\n\n## Where\n${files}`), expected);
+  });
+}

@@ -33,7 +33,7 @@ const expected = new Map([
   [4, [server('httphandler')]],
   [5, [server('handlepost')]],
   [6, [atc('sessioncolor')]],
-  [7, [atc('drawscope'), atc('byOwner', '247-258')]],
+  [7, [atc('drawscope'), atc('shapeSectors', '165'), atc('byOwner', '247-258')]],
   [8, [dashboard('onKey', '125-137')]],
   [9, [chat('new'), chat('do_post', '71')]],
   [10, [chat('new')]],
@@ -150,7 +150,7 @@ const expected = new Map([
   [135, []],
   [136, [chat('do_post', '140-155'), chat('new', '428-429')]],
   [137, []],
-  [138, []],
+  [138, [capture('redact')]],
   [149, []],
   [150, [record('bin/test/ux-foundation.test.mjs', 'dark-graph-bars')]],
   [156, []],
@@ -237,6 +237,13 @@ for (const { number, body } of reports) {
     }
   });
 }
+
+test('historical issues #27 and #138 share the redact location', () => {
+  const keys = (number) => issueRecords(reports.find((r) => r.number === number).body)
+    .map(({ file, symbol }) => `${file}:${symbol.toLowerCase()}`);
+  const earlier = keys(27);
+  assert.deepEqual(keys(138).filter((key) => earlier.includes(key)), ['bin/capture.mjs:redact']);
+});
 
 const grouped = '(`CI_RANK`, `landingRank`, `landingSuggestion`)';
 const atcPositions = '`dashboard/views/atc.html:186`, `:292–323`, `:325–339` (`openPr`, `drawSequence`, `drawLanded`)';

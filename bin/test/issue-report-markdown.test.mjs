@@ -47,3 +47,25 @@ for (const count of [0, 1, 2, 3, 4]) {
     assert.deepEqual(evidence(lines), count % 2 ? visible : visible.slice(1));
   });
 }
+
+for (const count of [0, 1, 2, 3, 4]) {
+  test(`interprets a backtick opener after ${count} backslashes`, () => {
+    const example = '\\'.repeat(count) + '`sample.mjs:fake`';
+    assert.deepEqual(evidence(['## Where', example, '', ...real]),
+      count % 2 ? visible : ['where `sample.mjs:fake`', ...visible]);
+  });
+}
+
+for (const [name, text, values] of [
+  ['escaping the first of two ticks leaves a one-tick opener', '\\``one`', ['one']],
+  ['escaping the first of three ticks leaves a two-tick opener', '\\```two `literal` ticks``', ['two `literal` ticks']],
+  ['remaining opener requires an equal-length closer', '\\``one``', []],
+  ['even backslashes preserve the whole opening run', '\\\\``two `literal` ticks``', ['two `literal` ticks']],
+  ['backslash inside code does not escape its closer', '`one\\` and `two`', ['one\\', 'two']],
+  ['escaped opener exposes a comment containing a backtick', '\\`literal <!-- hidden\n` here --> `live.mjs:fix`', ['live.mjs:fix']],
+  ['genuine span owns a comment opener after a soft wrap', '\\\\`literal\n<!-- inside code` then `live.mjs:fix`', ['literal <!-- inside code', 'live.mjs:fix']],
+]) {
+  test(name, () => {
+    assert.deepEqual(evidence(['## Where', text]), values.map(value => 'where `' + value + '`'));
+  });
+}
