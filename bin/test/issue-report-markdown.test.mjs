@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { isLinkedCitation } from '../issue-report.mjs';
 import { reportTokens } from '../issue-report-tokens.mjs';
 
 const sample = ['## Example', '`sample.mjs:fake`', '<!-- zm-fp: sample.mjs:fake:example -->'];
@@ -116,7 +117,7 @@ for (const [name, linked, shown] of [
 }
 
 test('a plain linked source coordinate remains one citation at its visible offsets', () => {
-  const [block] = reportTokens('See [src/a.mjs#L12-L15](other.mjs#L80) (`render`)');
+  const [block] = reportTokens('See [src/a.mjs#L12-L15](other.mjs#L80) (`render`)', isLinkedCitation);
   assert.equal(block.text, 'See src/a.mjs#L12-L15 (`render`)');
   assert.deepEqual(block.tokens.filter(({ kind }) => kind === 'code').map(({ value, start, end }) =>
     [value, block.text.slice(start, end)]), [
@@ -125,11 +126,18 @@ test('a plain linked source coordinate remains one citation at its visible offse
 });
 
 test('a plain linked source path can take its line range from after the destination', () => {
-  const [block] = reportTokens('## Where\n<!-- template\n\nend --> `render` in [src/a.mjs](other.mjs) lines 12–15');
+  const [block] = reportTokens('## Where\n<!-- template\n\nend --> `render` in [src/a.mjs](other.mjs) lines 12–15', isLinkedCitation);
   assert.equal(block.text, '`render` in src/a.mjs lines 12–15');
   const [symbol, file] = block.tokens.filter(({ kind }) => kind === 'code');
   assert.equal(symbol.value, 'render');
   assert.equal(file?.value, 'src/a.mjs');
+  assert.equal(block.text.slice(file.end), ' lines 12–15');
+});
+
+test('a line annotation after a soft-wrapped plain source link stays adjacent', () => {
+  const [block] = reportTokens('`render` in [src/a.mjs](other.mjs)\nlines 12–15', isLinkedCitation);
+  const file = block.tokens.find(({ value }) => value === 'src/a.mjs');
+  assert.equal(file?.kind, 'code');
   assert.equal(block.text.slice(file.end), ' lines 12–15');
 });
 

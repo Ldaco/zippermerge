@@ -1,10 +1,7 @@
 const fingerprint = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s<>]+:[^:\s<>]+:[^\s<>]+)[\t ]*-->[\t ]*$/;
 const underline = /^ {0,3}(?:=+|-+)[\t ]*$/;
 const thematicBreak = /^ {0,3}(?:(?:-[\t ]*){3,}|(?:\*[\t ]*){3,}|(?:_[\t ]*){3,})$/;
-
-function normalize(text) {
-  return text.trim().replace(/[\t ]*\n[\t ]*/g, ' ');
-}
+const softWrap = /[\t ]*\n[\t ]*/g;
 
 function escapedAt(text, index) {
   let start = index;
@@ -28,36 +25,101 @@ function codeSpans(text) {
   return spans;
 }
 
-function takeParagraph(state) {
-  const text = normalize(state.text);
-  const parts = state.parts;
-  if (text) parts.push(text);
-  state.text = '';
-  state.parts = [];
-  return parts;
+function linkEnd(text, i) {
+  while (/\s/.test(text[i] ?? '')) i++;
+  if (text[i] === '<') {
+    const angle = /<(?:\\[^\n]|[^<>\\\n])*>/y;
+    angle.lastIndex = i;
+    if (!angle.test(text)) return;
+    i = angle.lastIndex;
+  } else {
+    let depth = 0;
+    while (i < text.length && !/\s/.test(text[i])) {
+      if (text[i] === '\\' && /[()\\]/.test(text[i + 1] ?? '')) i++;
+      else if (text[i] === '(') depth++;
+      else if (text[i] === ')') {
+        if (!depth) break;
+        depth--;
+      }
+      i++;
+    }
+    if (depth) return;
+  }
+  const tail = /(?:\s+(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\((?:\\[\s\S]|[^()\\])*\)))?\s*\)/y;
+  tail.lastIndex = i;
+  if (tail.test(text)) return tail.lastIndex;
 }
 
-function tokensOf(text) {
-  const tokens = [];
-  const spans = codeSpans(text);
-  const plain = /([A-Za-z0-9_$]+)|(\s+)|[^\s]/yu;
-  while (plain.lastIndex < text.length) {
-    const start = plain.lastIndex;
+function linkBoundaries(text, spans, isLinkedCitation) {
+  const boundaries = new Map();
+  const openings = [];
+  const syntax = /`|<!--|\[|\]/g;
+  let match;
+  while ((match = syntax.exec(text))) {
+    const start = match.index;
     const span = spans.get(start);
     if (span) {
-      const value = text.slice(start + span.width, span.end - span.width).trim();
-      tokens.push({ kind: 'code', value, start, end: span.end });
-      plain.lastIndex = span.end;
-    } else {
-      const [value, word, space] = plain.exec(text);
-      if (!space) tokens.push({ kind: word ? 'word' : 'punct', value, start, end: plain.lastIndex });
+      syntax.lastIndex = span.end;
+      continue;
+    }
+    if (escapedAt(text, start)) continue;
+    if (match[0] === '<!--') {
+      const close = text.indexOf('-->', syntax.lastIndex);
+      if (close < 0) break;
+      syntax.lastIndex = close + 3;
+    } else if (match[0] === '[') {
+      openings.push(start);
+    } else if (match[0] === ']' && openings.length) {
+      const open = openings.pop();
+      if (text[start + 1] !== '(' || (text[open - 1] === '!' && !escapedAt(text, open - 1))) continue;
+      const end = linkEnd(text, start + 2);
+      if (end === undefined) continue;
+      const label = text.slice(open + 1, start);
+      if (isLinkedCitation(label, text.slice(end))) boundaries.set(open, { end, label });
+      else {
+        boundaries.set(open, { end: open + 1 });
+        boundaries.set(start, { end });
+      }
+      // Inline links cannot contain another inline link.
+      openings.length = 0;
+      syntax.lastIndex = end;
     }
   }
-  return tokens;
+  return boundaries;
 }
 
-function* flush(state) {
-  for (const text of takeParagraph(state)) yield { section: state.section, text, tokens: tokensOf(text) };
+function finishPart(state) {
+  let text = '';
+  const tokens = [];
+  // Emit offsets as visible text is assembled. Hidden link destinations cannot
+  // merge two adjacent code spans or turn punctuation into a new delimiter.
+  function appendProse(raw) {
+    const prose = (text ? raw : raw.trimStart()).replace(softWrap, ' ');
+    for (const match of prose.matchAll(/([A-Za-z0-9_$]+)|[^\s]/gu)) {
+      const start = text.length + match.index;
+      tokens.push({ kind: match[1] ? 'word' : 'punct', value: match[0], start, end: start + match[0].length });
+    }
+    text += prose;
+  }
+  for (const { before, raw, width } of state.atoms) {
+    appendProse(before);
+    const start = text.length;
+    const shown = raw.replace(softWrap, ' ');
+    text += shown;
+    tokens.push({ kind: 'code', value: shown.slice(width, shown.length - width).trim(), start, end: text.length });
+  }
+  appendProse(state.text);
+  text = text.trimEnd();
+  if (text) state.parts.push({ section: state.section, text, tokens });
+  state.atoms = [];
+  state.text = '';
+}
+
+function takeParagraph(state) {
+  finishPart(state);
+  const parts = state.parts;
+  state.parts = [];
+  return parts;
 }
 
 // Interpret indentation relative to the containing lists and quotes. Peeking at
@@ -109,34 +171,38 @@ function* prose(rows, state) {
     if (row.hardBreak) hardBreaks.add(source.length - 1);
   }
   const spans = codeSpans(source);
-  const inline = /<!--|[^`<\n]+|[\s\S]/yu;
+  const links = linkBoundaries(source, spans, state.isLinkedCitation);
+  const inline = /<!--|[^`<\[\]\n]+|[\s\S]/yu;
   while (inline.lastIndex < source.length) {
     // Only an exposed newline ends a hard break. Inside code or a comment,
     // the inline token has already consumed it along with its surrounding text.
     if (hardBreaks.has(inline.lastIndex)) {
       if (state.text.endsWith('\\')) state.text = state.text.slice(0, -1);
       // Keep the complete Markdown paragraph available for a Setext underline.
-      const text = normalize(state.text);
-      if (text) state.parts.push(text);
-      state.text = '';
+      finishPart(state);
       inline.lastIndex++;
       continue;
     }
     const row = starts.get(inline.lastIndex);
-    if (row?.indented && !state.parts.length && !state.text.trim()) {
+    if (row?.indented && !state.parts.length && !state.atoms.length && !state.text.trim()) {
       inline.lastIndex += row.text.length + 1;
       continue;
     }
     if (row?.marker) {
-      yield* flush(state);
+      yield* takeParagraph(state);
       yield { fingerprint: row.marker };
       inline.lastIndex += row.text.length + 1;
       continue;
     }
     const span = spans.get(inline.lastIndex);
-    if (span) {
-      state.text += source.slice(inline.lastIndex, span.end);
-      inline.lastIndex = span.end;
+    const link = links.get(inline.lastIndex);
+    if (span || link?.label) {
+      const raw = span ? source.slice(inline.lastIndex, span.end) : link.label;
+      state.atoms.push({ before: state.text, raw, width: span?.width ?? 0 });
+      state.text = '';
+    }
+    if (span || link) {
+      inline.lastIndex = (span || link).end;
       continue;
     }
     const match = inline.exec(source);
@@ -154,14 +220,14 @@ function* prose(rows, state) {
     }
     inline.lastIndex = close + 3;
     const end = source.indexOf('\n', inline.lastIndex);
-    if (standalone && !source.slice(inline.lastIndex, end).trim()) yield* flush(state);
+    if (standalone && !source.slice(inline.lastIndex, end).trim()) yield* takeParagraph(state);
     else state.text += ' ';
   }
 }
 
-export function* reportTokens(body) {
+export function* reportTokens(body, isLinkedCitation = () => false) {
   const lines = body.split(/\r\n?|\n/);
-  const state = { section: '', text: '', comment: '', parts: [] };
+  const state = { section: '', text: '', comment: '', parts: [], atoms: [], isLinkedCitation };
   let containers = [];
   let literal = '';
   let i = 0;
@@ -172,7 +238,7 @@ export function* reportTokens(body) {
       const close = raw.indexOf('-->');
       if (close < 0) continue;
       raw = raw.slice(close + 3);
-      if (state.comment === 'standalone' && !raw.trim()) yield* flush(state);
+      if (state.comment === 'standalone' && !raw.trim()) yield* takeParagraph(state);
       state.comment = '';
       if (!raw.trim()) continue;
       // A suffix after --> is inline content on its original line.
@@ -188,18 +254,17 @@ export function* reportTokens(body) {
         if (closed) literal = '';
         continue;
       }
-      if (row.underline && !row.left && !row.entered && (state.parts.length || state.text.trim())) {
-        state.section = takeParagraph(state).join(' ').toLowerCase();
+      if (row.underline && !row.left && !row.entered && (state.parts.length || state.atoms.length || state.text.trim())) {
+        state.section = takeParagraph(state).map(({ text }) => text).join(' ').toLowerCase();
         continue;
       }
-      if (row.left || row.entered || row.fence || row.pre || row.blank || row.heading || row.thematicBreak) yield* flush(state);
+      if (row.left || row.entered || row.fence || row.pre || row.blank || row.heading || row.thematicBreak) yield* takeParagraph(state);
       if (row.fence) literal = row.fence[1];
       if (row.pre && !/<\/pre>/i.test(row.text)) literal = 'pre';
       if (row.fence || row.pre || row.blank || row.thematicBreak) continue;
       if (row.heading) {
         yield* prose([{ text: row.heading[1] ?? '' }], state);
-        state.section = normalize(state.text).replace(/(?:^|[\t ]+)#+$/, '').trim().toLowerCase();
-        state.text = '';
+        state.section = takeParagraph(state).map(({ text }) => text).join(' ').replace(/(?:^|[\t ]+)#+$/, '').trim().toLowerCase();
         continue;
       }
     }
@@ -214,5 +279,5 @@ export function* reportTokens(body) {
     }
     yield* prose(rows, state);
   }
-  yield* flush(state);
+  yield* takeParagraph(state);
 }

@@ -8,7 +8,7 @@ const coordinateSeparator = String.raw`(?:\s*,\s*(?:and\s+)?|\s+and\s+)`;
 const coordinates = String.raw`${range}(?:${coordinateSeparator}${range})*`;
 const inlineReference = new RegExp(String.raw`^([^:#\s]+)(?::(${symbolPattern}))?(?:(?::|#L)\s*(${coordinates}))?$`);
 const abbreviation = new RegExp(String.raw`^(?::|#L)?(${coordinates})$`);
-const lineNote = new RegExp(String.raw`^[ \t]+(?:near[ \t]+)?lines?[ \t]+(${coordinates})(?=$|[\s),.;:])`, 'i');
+const lineNote = new RegExp(String.raw`^\s+(?:near\s+)?lines?\s+(${coordinates})(?=$|[\s),.;:])`, 'i');
 const coordinateSplit = new RegExp(coordinateSeparator, 'i');
 const bindingPunctuation = /^[,:@–—]$/;
 
@@ -19,10 +19,21 @@ function fileName(path) {
   return /[\s\\:<>`]/.test(file) || file.split('/').some((part) => !part || part === '.' || part === '..') ? null : file;
 }
 
+export function isLinkedCitation(value, suffix, trackedPaths = new Set()) {
+  const match = inlineReference.exec(value);
+  if (!match || abbreviation.test(value) || !fileName(match[1])) return false;
+  const [, path, symbol, position] = match;
+  return Boolean(symbol || position || lineNote.test(suffix) || fileEvidence(path, trackedPaths));
+}
+
 // Qualified paths identify themselves. For a bare root name the tree can
 // establish presence, establish absence, or leave the question unanswered.
-function fileEvidence(path, trackedPaths) {
-  return /[./]/.test(path) || trackedPaths.has(path);
+function fileEvidence(path, trackedPaths, explicit = false) {
+  return path.includes('/') || (explicit && path.includes('.')) || trackedPaths.has(path);
+}
+
+function citationEvidence(token, trackedPaths) {
+  return fileEvidence(token.path, trackedPaths, token.ref.line !== null || token.ref.symbol !== null);
 }
 
 function record(file, symbol, line = null) {
@@ -112,7 +123,7 @@ function citationTokens({ text, tokens }) {
 function fingerprintRecords(payload, trackedPaths) {
   const [path, symbols, detail] = payload.split(':');
   const file = path && fileName(path);
-  if (!file || !symbols || !detail || fileEvidence(path, trackedPaths) !== true) return [];
+  if (!file || !symbols || !detail || fileEvidence(path, trackedPaths, true) !== true) return [];
   const names = symbols.split('+');
   // Explicit components are opaque names (including CSS selectors and custom properties).
   return names.includes('') ? [] : names.map((name) => record(file, name));
@@ -156,13 +167,20 @@ function passageRecords(text, tokens, trackedPaths) {
        (sentenceStart(i - 1) && /^(?:in|at|from)$/i.test(previous.value))));
     if (ref && (ref.line !== null || ref.symbol !== null || (namesSource && token.path.includes('/')) ||
         trackedPaths.has(ref.file) === true)) {
-      file = fileEvidence(token.path, trackedPaths) === true ? ref.file : undefined;
+      file = citationEvidence(token, trackedPaths) === true ? ref.file : undefined;
       nextSubjectAt = -1;
       continue;
     }
-    if (!startsSentence && token.start !== nextSubjectAt) continue;
+    // "..., then name (lines ...)" identifies the next located step. An
+    // incidental "then" or an unlocated step does not introduce a finding.
+    const beforeThen = tokens[i - 2];
+    const nextStep = previous?.kind === 'word' && /^then$/i.test(previous.value) &&
+      (sentenceStart(i - 1) || listSeparator(beforeThen) || conjunction(beforeThen));
+    if (!startsSentence && token.start !== nextSubjectAt && !nextStep) continue;
     const after = text.slice(token.end);
-    const location = parentheticalLines.exec(after) ?? locatedPredicate.exec(after);
+    const attached = parentheticalLines.exec(after);
+    if (nextStep && !attached) continue;
+    const location = attached ?? locatedPredicate.exec(after);
     if (file && symbolToken(token, trackedPaths, true) && (location || failingPredicate.test(after))) {
       for (const line of location ? linesOf(location[1]) : [null]) records.push(record(file, token.value, line));
       nextSubjectAt = -1;
@@ -171,11 +189,6 @@ function passageRecords(text, tokens, trackedPaths) {
         const separator = nextMember.exec(text.slice(end));
         if (separator) nextSubjectAt = end + separator[0].length;
       }
-    } else if (ref && startsSentence && token.path.includes('.')) {
-      // A bare dotted atom opening another source description can itself be
-      // a filename. A property mentioned inside a sentence cannot reset it.
-      file = ref.file;
-      nextSubjectAt = -1;
     }
   }
   return records;
@@ -185,7 +198,7 @@ function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCite
   const bound = new Map();
   const consumed = new Set();
   const isSymbol = (token, namedByPreposition) => !consumed.has(token) && symbolToken(token, trackedPaths, namedByPreposition);
-  const isFile = (token) => token?.ref?.symbol === null && !consumed.has(token) && fileEvidence(token.path, trackedPaths) === true;
+  const isFile = (token) => token?.ref?.symbol === null && !consumed.has(token) && citationEvidence(token, trackedPaths) === true;
   const pairedFile = (left, right) => {
     const fileFirst = isFile(left) && isSymbol(right);
     const fileLast = isFile(right) && isSymbol(left);
@@ -304,7 +317,7 @@ function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCite
     if (bound.has(token)) return bound.get(token);
     const ref = token.ref;
     if (!ref || consumed.has(token) || (block.section !== 'where' && ref.symbol === null)) return [];
-    const evidence = fileEvidence(token.path, trackedPaths);
+    const evidence = citationEvidence(token, trackedPaths);
     if (evidence === true) return token.lines.length > 1
       ? token.lines.map((line) => record(ref.file, ref.symbol, line)) : [ref];
     // An unresolved explicit Where citation can contradict a Summary command,
@@ -327,15 +340,17 @@ function summaryEvidence(text, tokens, trackedPaths) {
   if (/^(bash|sh)$/.test(words[0])) words.shift();
   if (words.length < 2) return { subject: index === 0 ? leading : null };
   const file = fileName(words[0]);
-  if (!file || !identifier.test(words[1]) || fileEvidence(words[0], trackedPaths) !== true) return {};
+  if (!file || !identifier.test(words[1])) return {};
+  const confirmedFile = fileEvidence(words[0], trackedPaths) === true;
   const prose = tokens.slice(index + 1).map((t) => t.kind === 'code' ? ' ' : t.value).join(' ').toLowerCase();
   const failure = /^(?:(?:intermittently|sometimes|unexpectedly)\s+)?(?:fails?|crash(?:es)?|hangs?|times? out)\b/.test(prose);
-  return { command: record(file, words[1]), failure, prose };
+  return { command: record(file, words[1]), confirmedFile, failure, prose };
 }
 
-function supportsCommand({ command, failure, prose }, markers, where, unverifiedFiles) {
+function supportsCommand({ command, confirmedFile, failure, prose }, markers, where, unverifiedFiles) {
   if (markers.length && !markers.some((r) => r.file === command.file)) return false;
   const sameFile = where.filter((r) => r.file === command.file);
+  if (!confirmedFile && !sameFile.length && !markers.length) return false;
   if (!sameFile.length && (where.length || unverifiedFiles.size) && !unverifiedFiles.has(command.file)) return false;
   const name = command.symbol.toLowerCase();
   if (failure || sameFile.some((r) => r.symbol?.toLowerCase() === name)) return true;
@@ -361,7 +376,8 @@ export function issueRecords(body, trackedPaths = new Set()) {
   const unverifiedFiles = new Set();
   const lineCited = new Set();
   let summary;
-  for (const block of reportTokens(body)) {
+  const linkedCitation = (label, suffix) => isLinkedCitation(label, suffix, trackedPaths);
+  for (const block of reportTokens(body, linkedCitation)) {
     if (block.fingerprint !== undefined) {
       markers.push(...fingerprintRecords(block.fingerprint, trackedPaths));
       continue;

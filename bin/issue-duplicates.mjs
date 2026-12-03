@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { issueRecords } from './issue-report.mjs';
-import { commentBodies, github, maxBodyCharacters, openIssues } from './issue-scan-api.mjs';
+import { commentPages, github, maxBodyCharacters, openIssues, targetIsOpen } from './issue-scan-api.mjs';
 
 function boundedBody(body) {
   if (body.length <= maxBodyCharacters) return body;
@@ -55,9 +55,12 @@ function denialDirectory(repo) {
 function postMissingComments(repo, number, missing, directory) {
   const comments = `repos/${repo}/issues/${number}/comments`;
   try {
-    for (const body of commentBodies(repo, number)) {
-      missing.delete(body?.trim());
-      if (!missing.size) return;
+    for (const { open, items } of commentPages(repo, number)) {
+      if (!open) return;
+      for (const body of items) {
+        missing.delete(body?.trim());
+        if (!missing.size) return;
+      }
     }
   } catch (error) {
     console.error(`Could not read comments on #${number}: ${error.message}`);
@@ -71,6 +74,14 @@ function postMissingComments(repo, number, missing, directory) {
       console.error(`Skipping comment on #${number} for #${earlier} after a previous denial. Remove ${marker} to retry.`);
       process.exitCode = 1;
       continue;
+    }
+    // A target can close between two notices, even after the last comment page.
+    try {
+      if (!targetIsOpen(repo, number)) return;
+    } catch (error) {
+      console.error(`Could not verify state of #${number}: ${error.message}`);
+      process.exitCode = 1;
+      return;
     }
     try {
       github(comments, '--method', 'POST', '-f', `body=${message}`);

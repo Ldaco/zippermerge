@@ -6,6 +6,17 @@ const atc = 'dashboard/views/atc.html';
 const where = (text) => '## Where\n' + text;
 const cite = (file, symbol, line = null) => ({ file, symbol, line });
 
+for (const [label, text, expected] of [
+  ['qualified file before symbol', '[src/ui.mjs](elsewhere) (`draw`)', [cite('src/ui.mjs', 'draw')]],
+  ['tracked root file after symbol', '`draw` in [ui.mjs](elsewhere)', [cite('ui.mjs', 'draw')]],
+  ['compact citation', '[src/ui.mjs:draw](elsewhere)', [cite('src/ui.mjs', 'draw')]],
+  ['property with a filename in the destination', '[prState.error](ui.mjs) (`draw`)', []],
+]) {
+  test(`plain Markdown link label with a ${label}`, () => {
+    assert.deepEqual(issueRecords(where(text), new Set(['ui.mjs'])), expected);
+  });
+}
+
 for (const [name, text, expected] of [
   ['positional abbreviated ranges', '`src/ui.mjs:12:3`, `:22–24`, and `:31` (`open`, `draw`, `close`).',
     [cite('src/ui.mjs', 'open', '12'), cite('src/ui.mjs', 'draw', '22-24'), cite('src/ui.mjs', 'close', '31')]],

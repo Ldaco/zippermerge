@@ -75,18 +75,19 @@ function* pages(cursor, fetchPage) {
   do {
     if (visited.has(cursor)) throw new Error('Repeated GitHub pagination cursor');
     visited.add(cursor);
-    const { items, next } = fetchPage(cursor);
+    const page = fetchPage(cursor);
+    const { items, next } = page;
     if (!Array.isArray(items) || (next !== null && (typeof next !== 'string' || !next))) {
       throw new Error('Incomplete GitHub page');
     }
-    yield* items;
+    yield page;
     cursor = next;
   } while (cursor !== null);
 }
 
-export function openIssues(repo) {
+export function* openIssues(repo) {
   const first = `repos/${repo}/issues?state=open&sort=created&direction=asc&per_page=${pageSize}`;
-  return pages(first, (url) => {
+  const listing = pages(first, (url) => {
     const { headers, data } = github(url, '--jq', issueProjection);
     const links = (headers.get('link') || '').matchAll(/<([^>]+)>([^<]*)/g);
     for (const [, target, parameters] of links) {
@@ -94,22 +95,24 @@ export function openIssues(repo) {
     }
     return { items: data, next: null };
   });
+  for (const { items } of listing) yield* items;
 }
 
 const commentQuery = `query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
   repository(owner:$owner, name:$name) { issue(number:$number) {
+    state
     comments(first:100, after:$cursor) { pageInfo { hasNextPage endCursor } nodes { body } }
   } }
 }`;
 const commentProjection = `if (.errors | length) > 0 then {errors}
-  else .data.repository.issue.comments |
+  else .data.repository.issue | .state as $state | .comments |
     if (.nodes | type) == "array" and all(.nodes[]; (.body | type) == "string") then
-      {pageInfo, bodies: [.nodes[] | ${bodyPrefix} | if length > ${maxBodyCharacters} then null else . end]}
+      {state: $state, pageInfo, bodies: [.nodes[] | ${bodyPrefix} | if length > ${maxBodyCharacters} then null else . end]}
     else null end end`;
 
 // The REST comment list advertises offsets. Use the connection's stable cursor
 // so deleting an earlier comment cannot move an existing notice past a reader.
-export function commentBodies(repo, number) {
+export function commentPages(repo, number) {
   const [owner, name] = repo.split('/');
   const fields = ['-f', `query=${commentQuery}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`];
   return pages(null, (cursor) => {
@@ -118,6 +121,18 @@ export function commentBodies(repo, number) {
     if (typeof data?.pageInfo?.hasNextPage !== 'boolean' || (data.pageInfo.hasNextPage && !data.pageInfo.endCursor)) {
       throw new Error('Incomplete GitHub comment connection');
     }
-    return { items: data.bodies, next: data.pageInfo.hasNextPage ? data.pageInfo.endCursor : null };
+    return { open: isOpen(data.state), items: data.bodies, next: data.pageInfo.hasNextPage ? data.pageInfo.endCursor : null };
   });
+}
+
+// REST uses lowercase state names and GraphQL uses uppercase.
+function isOpen(state) {
+  if (state === 'open' || state === 'OPEN') return true;
+  if (state === 'closed' || state === 'CLOSED') return false;
+  throw new Error('Missing or invalid GitHub issue state');
+}
+
+export function targetIsOpen(repo, number) {
+  const { data } = github(`repos/${repo}/issues/${number}`, '--jq', '{state}');
+  return isOpen(data?.state);
 }
