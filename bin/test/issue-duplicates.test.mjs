@@ -121,9 +121,11 @@ function fixture(t, issues, comments = {}, {
       const url = new URL(target, 'https://api.github.com/');
       const resource = cursor?.resource ?? url.pathname.slice(1);
       const params = url.searchParams;
-      function response(body, link = '', status = '200 OK') {
+      function response(body, link = '', status = '200 OK', extraHeaders = '') {
         const headers = ['HTTP/2.0 ' + status, 'Content-Type: application/json'];
-        if (link) headers.push('Link: <https://api.github.com/unused>; rel="first", <' + link + '>; rel="next"');
+        if (extraHeaders) headers.push(extraHeaders);
+        if (link) headers.push('Link: <https://api.github.com/unused>; rel="first", <' + link + '>; rel="next"',
+          'Link: <https://api.github.com/unused-last>; rel="last"');
         return (include ? headers.join('\r\n') + '\r\n\r\n' : '') + body;
       }
       function attempt(verb, number, value) {
@@ -131,9 +133,10 @@ function fixture(t, issues, comments = {}, {
         const failure = data.failures.find(f => f.verb === verb && f.number === number && f.value === value && f.remaining > 0);
         if (failure) {
           failure.remaining--;
-          data.failedAt = data.calls.length;
+          data.eventAt = data.calls.length;
         }
         writeFileSync(state, JSON.stringify(data));
+        if (failure?.success) return failure;
         if (failure) throw Object.assign(new Error(failure.message), {
           status: 1, stderr: failure.message, stdout: include ? failure.headers ?? '' : '',
         });
@@ -141,6 +144,7 @@ function fixture(t, issues, comments = {}, {
       function list(pages) {
         assert.equal(params.get('per_page'), '100');
         const page = Number(params.get('page') ?? 1);
+        if (resource === endpoint) attempt('ISSUES', 0, page);
         const slurp = args.includes('--slurp');
         const projection = resource === endpoint
           ? 'map({number, state, body: (.body // "")[:65537], isPullRequest: has("pull_request")})'
@@ -216,8 +220,12 @@ function fixture(t, issues, comments = {}, {
         const prior = fields.cursor && continuations.get(fields.cursor);
         if (fields.cursor) assert.equal(prior?.issue, number, 'use the exact previous endCursor for this issue');
         const page = prior ? prior.page + 1 : 1;
-        attempt('GET', number, page);
+        const event = attempt('GET', number, page);
         data.pages.push([endpoint + '/' + number + '/comments', page]);
+        if (event?.responseBody) {
+          writeFileSync(state, JSON.stringify(data));
+          return response(JSON.stringify(event.responseBody), '', '200 OK', event.extraHeaders);
+        }
         if (number === ${JSON.stringify(partialCommentsOn ?? null)}) {
           writeFileSync(state, JSON.stringify(data));
           return response(JSON.stringify({ errors: [{ message: 'Comments unavailable' }], pageInfo: null, bodies: [] }));
@@ -231,7 +239,7 @@ function fixture(t, issues, comments = {}, {
         const hasNextPage = start + batch.length < all.length;
         deleteFirstComment(number, page);
         writeFileSync(state, JSON.stringify(data));
-        return response(JSON.stringify({ pageInfo: { hasNextPage, endCursor }, bodies }));
+        return response(JSON.stringify({ pageInfo: { hasNextPage, endCursor }, bodies }), '', '200 OK', event?.extraHeaders);
       }
       function deleteFirstComment(number, page) {
         if (page === 1 && number === ${JSON.stringify(deleteCommentAfterPageOne ?? null)}) {
@@ -255,13 +263,13 @@ function fixture(t, issues, comments = {}, {
       const [method, verb, field, body] = args.slice(1).filter(arg => arg !== '--include');
       assert.deepEqual([method, verb, field], ['--method', 'POST', '-f']);
       assert.match(body, /^body=possible duplicate of #\d+$/);
-      attempt('POST', number, Number(body.split('#')[1]));
+      const event = attempt('POST', number, Number(body.split('#')[1]));
       const comment = { body: body.slice(5) };
       const batches = data.comments[number] ??= [[]];
       batches.at(-1).push({ ...comment, id: (batches.flat().at(-1)?.id ?? 0) + 1 });
       data.posts.push({ number, ...comment });
       writeFileSync(state, JSON.stringify(data));
-      return response(JSON.stringify(comment), '', '201 Created');
+      return response(JSON.stringify(comment), '', '201 Created', event?.extraHeaders);
     };
     syncBuiltinESMExports();
   `);
@@ -275,7 +283,7 @@ function fixture(t, issues, comments = {}, {
     pages: () => readState().pages,
     issueStates: () => readState().issueStates,
     attempts: verb => readState().attempts.filter(([method]) => method === verb).map(([, number, value]) => [number, value]),
-    callsAfterFailure: () => { const data = readState(); return data.calls.slice(data.failedAt); },
+    callsAfterSignal: () => { const data = readState(); return data.calls.slice(data.eventAt); },
     advance: ms => { const data = readState(); data.clock += ms; writeFileSync(state, JSON.stringify(data)); },
     reopen: number => {
       const data = readState();
@@ -1153,20 +1161,22 @@ const primaryReset = scanClock / 1000 + 120;
 for (const [description, verb, message, headers] of [
   ['rate-limit error text', 'POST', 'gh: API rate limit exceeded (HTTP 403)', ''],
   ['write Retry-After', 'POST', 'gh: Forbidden (HTTP 403)', 'HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n{}'],
+  ['colorized gh response', 'POST', 'gh: Forbidden (HTTP 403)',
+    '\x1b[1mHTTP/2.0 403 Forbidden\x1b[0m\r\nRetry-After: 60\r\n\r\n{}'],
   ['read Retry-After', 'GET', 'gh: Too Many Requests (HTTP 429)', 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n{}'],
   ['exhausted primary quota', 'POST', 'gh: Forbidden (HTTP 403)', `HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: ${primaryReset}\r\n\r\n{}`],
   ['a secondary limit on a read', 'GET', 'gh: Forbidden (HTTP 403)',
     'HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 12\r\n\r\n{"message":"You have exceeded a secondary rate limit."}'],
 ]) {
   test(`${description} suspends all remaining GitHub work and preserves every finding`, (t) => {
-    const { run, posts, attempts, callsAfterFailure, advance } = fixture(t, twoPairs, {}, {
+    const { run, posts, attempts, callsAfterSignal, advance } = fixture(t, twoPairs, {}, {
       clock: scanClock, failures: [{ verb, number: 2, value: 1, message, headers, remaining: 1 }],
     });
     const first = run('--comment');
     assert.equal(first.status, 1, first.stderr);
     assert.deepEqual(first.stdout.trim().split(/\r?\n/), bothFindings);
     assert.match(first.stderr, /retry|cooldown|backoff|rate.limit/i);
-    assert.deepEqual(callsAfterFailure(), []);
+    assert.deepEqual(callsAfterSignal(), []);
     assert.deepEqual(attempts('GET'), [[2, 1]]);
     assert.deepEqual(attempts('POST'), verb === 'POST' ? [[2, 1]] : []);
     assert.deepEqual(posts(), []);
@@ -1177,6 +1187,65 @@ for (const [description, verb, message, headers] of [
     assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }, laterPost]);
   });
 }
+
+test('a successful POST that consumes the last request postpones the later pair', (t) => {
+  const { run, posts, callsAfterSignal, advance } = fixture(t, twoPairs, {}, {
+    clock: scanClock, failures: [{ verb: 'POST', number: 2, value: 1, remaining: 1, success: true,
+      extraHeaders: `X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: ${primaryReset}` }],
+  });
+  const first = run('--comment');
+  assert.equal(first.status, 1, first.stderr);
+  assert.deepEqual(first.stdout.trim().split(/\r?\n/), bothFindings);
+  assert.deepEqual(callsAfterSignal(), []);
+  assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }]);
+  advance(180_000);
+  const later = run('--comment');
+  assert.equal(later.status, 0, later.stderr);
+  assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }, laterPost]);
+});
+
+test('a zero Retry-After permits later work without remembering a denied pair', (t) => {
+  const { run, posts } = fixture(t, twoPairs, {}, {
+    clock: scanClock, failures: [{ verb: 'POST', number: 2, value: 1, remaining: 1,
+      message: 'gh: Forbidden (HTTP 403)', headers: 'HTTP/2.0 403 Forbidden\r\nRetry-After: 0\r\n\r\n{}' }],
+  });
+  assert.equal(run('--comment').status, 1);
+  assert.deepEqual(posts(), [laterPost]);
+  const next = run('--comment');
+  assert.equal(next.status, 0, next.stderr);
+  assert.deepEqual(posts(), [laterPost, { number: 2, body: 'possible duplicate of #1' }]);
+});
+
+test('an HTTP 200 GraphQL RATE_LIMITED error pauses later requests', (t) => {
+  const { run, posts, callsAfterSignal, advance } = fixture(t, twoPairs, {}, {
+    clock: scanClock, failures: [{ verb: 'GET', number: 2, value: 1, remaining: 1, success: true,
+      responseBody: { errors: [{ type: 'RATE_LIMITED', message: 'Request budget exhausted' }], pageInfo: null, bodies: [] } }],
+  });
+  const first = run('--comment');
+  assert.equal(first.status, 1, first.stderr);
+  assert.deepEqual(first.stdout.trim().split(/\r?\n/), bothFindings);
+  assert.deepEqual(callsAfterSignal(), []);
+  assert.deepEqual(posts(), []);
+  advance(24 * 60 * 60 * 1000);
+  const later = run('--comment');
+  assert.equal(later.status, 0, later.stderr);
+  assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }, laterPost]);
+});
+
+test('a throttled issue continuation reports matches already known without posting from an incomplete scan', (t) => {
+  const others = Array.from({ length: 99 }, (_, i) => ({ number: i + 3, state: 'open', body: '' }));
+  const { run, posts, callsAfterSignal, attempts } = fixture(t, [[...twoPairs[0].slice(0, 2), ...others]], {}, {
+    clock: scanClock, failures: [{ verb: 'ISSUES', number: 0, value: 2, remaining: 1,
+      message: 'gh: Forbidden (HTTP 403)', headers: 'HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n{}' }],
+  });
+  const result = run('--comment');
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout.trim(), bothFindings[0]);
+  assert.match(result.stderr, /retry|cooldown|backoff|rate.limit/i);
+  assert.deepEqual(callsAfterSignal(), []);
+  assert.deepEqual(attempts('POST'), []);
+  assert.deepEqual(posts(), []);
+});
 
 test('a denied pair leaves other existing and newly opened matches on the same issue eligible', (t) => {
   const { run, posts, attempts, reopen } = fixture(t, [[
