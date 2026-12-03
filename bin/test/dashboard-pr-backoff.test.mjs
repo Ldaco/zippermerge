@@ -218,7 +218,7 @@ if (limit === 'inflight-ci') {
   const handedOff = await readPublication(1);
   now += 3000;
   const refreshed = (await readBoard()).items[0].owner;
-  writeStatus('triage', 'PRs: https://github.com/test/repo/pull/1');
+  writeStatus('triage', 'PRs: #10 (blocked on CI (Windows)) https://github.com/test/repo/pull/1');
   const competing = await readPublication(1);
   writeStatus('new-owner', 'PRs: other/repo#1');
   writeStatus('triage', 'PRs: https://github.com/other/repo/pull/1\nHot files: #1');
@@ -405,7 +405,7 @@ test('publication uses the unique explicit PRs claimant and that owner’s landi
   assert.equal(cached, 'old-owner');
   assert.deepEqual([handedOff?.owner, handedOff?.hold], ['new-owner', 'hold: wait on release']);
   assert.equal(refreshed, 'new-owner', 'the ordinary board must also use the explicit PRs claim');
-  assert.equal(competing?.owner, null, 'two PRs field claims must defer assignment');
+  assert.equal(competing?.owner, null, 'a competing PRs claim after a nested status annotation must defer assignment');
   assert.equal(unclaimed?.owner, null, 'a checkout, incidental mentions, and other-repository claims cannot assign this PR');
   assert.equal(byUrl?.owner, 'triage');
   assert.equal(byUrl.hold, 'hold: waiting for release');

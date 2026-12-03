@@ -49,6 +49,7 @@ function scratchBoard(t) {
           ...pr,
           ...(publication && posting && 'ownerBeforePost' in replay && { owner: replay.ownerBeforePost }),
           ...(publication && posting && 'headBeforePost' in replay && { sha: replay.headBeforePost }),
+          ...(publication && posting && 'baseBeforePost' in replay && { baseRef: replay.baseBeforePost }),
           ...(publication && posting && 'checksBeforePost' in replay && { checks: replay.checksBeforePost ?? undefined }),
         }));
         if (publication) {
@@ -213,7 +214,7 @@ function scratchBoard(t) {
     const result = spawnSync('bash', [chatScript, ...args], {
       cwd: root, encoding: 'utf8', windowsHide: true,
       env: {
-        ...process.env, CHAT_DIR: root.replaceAll('\\', '/'), ZM_HUMAN: 'human',
+        ...process.env, CHAT_DIR: root.replaceAll('\\', '/'), ZM_HUMAN: 'human', ZM_PR_REPO: 'example/repo',
         ...(input && {
           BOARD_URL: 'http://127.0.0.1:4747/api/board', NODE_OPTIONS: nodeOptions,
           TEST_COORDINATOR_REPLAY: JSON.stringify(input),
@@ -604,7 +605,10 @@ for (const legacy of [false, true]) {
       const stateFile = path.join(root, 'state', 'coordinator-tick.json');
       const state = JSON.parse(readFileSync(stateFile, 'utf8'));
       delete state.revision;
-      delete state.deliveries['123'].owner;
+      const delivery = state.deliveries['123'];
+      const { number, owner, head, baseRef } = delivery.pr;
+      delivery.readyFor = { number, owner, head, baseRef };
+      delete delivery.pr;
       writeFileSync(stateFile, JSON.stringify(state));
     }
 
@@ -719,6 +723,34 @@ for (const [label, data, expected] of [
 const pendingRun = { status: 'in_progress', conclusion: null };
 const failedRun = { status: 'completed', conclusion: 'failure' };
 
+for (const [rollup, checks, message] of [
+  ['FAILURE', summarizeCi([failedRun]), /CI FAILURE/],
+  ['PENDING', summarizeCi([pendingRun]), /CI PENDING/],
+  [null, summarizeCi([]), /CI has not reported any checks/],
+]) {
+  test(`a same-head rerun supersedes a queued CI blocker: ${rollup ?? 'no checks'}`, (t) => {
+    const { replay, posts } = scratchBoard(t);
+    const commit = { oid: replayHead, statusCheckRollup: rollup && { state: rollup } };
+    const board = replayBoard([{ number: 123, owner: 'agent', checks }]);
+    const github = { 'example/repo#123': replayPullRequest({ commits: { nodes: [{ commit }] } }) };
+    assert.equal(replay({ board, github, checksBeforePost: successfulChecks }, true).status, 0);
+    assert.deepEqual(posts(), []);
+    assert.equal(replay({ board, github }, true).status, 0);
+    assert.match(posts().join('\n'), message);
+  });
+}
+
+test('a repaired landing hold file supersedes its queued read error', (t) => {
+  const { root, posts, replay } = scratchBoard(t);
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  writeFileSync(path.join(root, 'state', 'pr-holds.json'), '{');
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+  assert.equal(replay({ ...input, holdBeforePost: {} }).status, 0);
+  assert.deepEqual(posts(), []);
+  assert.equal(replay(input).status, 0);
+  assert.match(posts().join('\n'), /@agent READY/);
+});
+
 for (const [change, current, blocked] of [
   ['added prerequisite', JSON.stringify({ 'example/repo#123': ['example/dep#9'] }), true],
   ['unreadable dependency list', '{', true],
@@ -737,13 +769,33 @@ for (const [change, current, blocked] of [
   });
 }
 
+test('two PRs checked in one tick use their own current prerequisite sets', (t) => {
+  const { root, posts, replay } = scratchBoard(t);
+  const board = replayBoard([{ number: 123, owner: 'alpha' }, { number: 124, owner: 'zeta' }]);
+  const mergedReply = (merged) => ({ body: { data: { repository: { pullRequest: { merged } } } } });
+  const github = { 'example/repo#123': replayPullRequest(), 'example/repo#124': replayPullRequest(),
+    'example/dep#3': mergedReply(true), 'example/dep#4': mergedReply(true), 'example/dep#5': mergedReply(false) };
+  writeFileSync(path.join(root, 'deps.json'), JSON.stringify({ 'example/repo#123': ['example/dep#3', 'example/dep#4'] }));
+  const depsBeforePost = JSON.stringify({
+    'EXAMPLE/REPO#123': ['example/dep#4', 'EXAMPLE/DEP#3', 'example/dep#4'],
+    'example/repo#124': ['example/dep#5'],
+  });
+  const result = replay({ board, github, depsBeforePost });
+  assert.equal(result.status, 0, result.stderr);
+  const notices = posts().join('\n');
+  assert.match(notices, /@alpha READY/);
+  assert.match(notices, /@zeta NOT READY .*waits for example\/dep#5 to merge/);
+  assert.doesNotMatch(notices, /@zeta READY/);
+});
+
 for (const [label, evidence, expected] of [
   ['CI failure', { commits: { nodes: [{ commit: { oid: replayHead, statusCheckRollup: { state: 'FAILURE' } } }] } }, /CI FAILURE/],
   ['review blocker and link', { findings: true }, /#pullrequestreview-42/],
 ]) {
   test(`publication binds ${label} to the head that was evaluated`, (t) => {
     const { posts, replay } = scratchBoard(t);
-    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest(evidence) } };
+    const checks = evidence.commits ? summarizeCi([failedRun], 'none') : successfulChecks;
+    const input = { board: replayBoard([{ number: 123, owner: 'agent', checks }]), github: { 'example/repo#123': replayPullRequest(evidence) } };
     const changed = replay({ ...input, headBeforePost: 'b'.repeat(40), checksBeforePost: successfulChecks });
     assert.equal(changed.status, 0, changed.stderr);
     assert.deepEqual(posts(), []);
@@ -798,7 +850,7 @@ for (const [caseName, rules, base, reason] of [
       author: { login: 'agent' }, commit: { oid: headRefOid }, submittedAt: '2026-12-01T20:51:00Z',
     });
     const board = replayBoard([{ number: 123, owner: 'agent', baseRef: 'main' }]);
-    const result = replay({ board, github: { 'example/repo#123': reply } });
+    const result = replay({ board, baseBeforePost: base, github: { 'example/repo#123': reply } });
     assert.equal(result.status, 0, result.stderr);
     const notices = posts().join('\n');
     assert.match(notices, new RegExp(`@agent NOT READY example/repo#123 .*hold: ${reason}`));

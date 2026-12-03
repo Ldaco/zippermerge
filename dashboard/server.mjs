@@ -889,35 +889,54 @@ function schedulePrs(delay) {
 }
 schedulePrs(3000);
 
-function prOwner(pr, wtItems, sessions) {
-  const w = wtItems.find((i) => i.branch && i.branch === pr.headRef && i.owner);
-  if (w) return w.owner;
-  const re = new RegExp(`#${pr.number}(?!\\d)`);
-  for (const s of sessions) {
-    const f = s.fields || {};
-    const hit = Object.values(f).some((v) => v && [v.value, ...(v.items || [])].some((l) => l && re.test(l)));
-    if (hit) return s.slug;
+// A PRs line can list several references, each followed by a parenthesized status.
+function* prRefsOutsideAnnotations(line) {
+  let depth = 0;
+  for (const token of line.match(/[()]|[^()\s,;]+/g) ?? []) {
+    if (token === '(') depth++;
+    else if (token === ')') {
+      if (!depth) return;
+      depth--;
+    } else if (!depth) yield token;
   }
-  return null;
+}
+
+function explicitPrOwners(sessions) {
+  const owners = new Map();
+  if (sessions.some((session) => session.error)) return owners;
+  for (const { slug, fields } of sessions) {
+    const field = fields.PRs;
+    if (!field) continue;
+    for (const line of [field.value, ...field.items]) {
+      for (const ref of prRefsOutsideAnnotations(line)) {
+        const shorthand = ref.replace(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\/?$/i, '$1#$2');
+        const match = /^(?:([\w.-]+\/[\w.-]+))?#([1-9]\d*)$/.exec(shorthand);
+        if (!match) break;
+        if (match[1] && match[1].toLowerCase() !== PR_REPO.toLowerCase()) continue;
+        const number = Number(match[2]);
+        if (!owners.has(number)) owners.set(number, slug);
+        else if (owners.get(number) !== slug) owners.set(number, null);
+      }
+    }
+  }
+  return owners;
 }
 
 async function publicationPr(number) {
   // Read the local assignment and hold inputs together. Sample the latest
   // head and CI evidence after those reads, without another GitHub request.
-  const [sessions, worktrees, rules] = await Promise.all([
-    buildSessions(), listWorktrees(), readHoldRules(MQ_HOLDS_FILE).catch(() => null),
+  const [sessions, rules] = await Promise.all([
+    buildSessions(), readHoldRules(MQ_HOLDS_FILE).catch(() => null),
   ]);
   if (sessions.some((session) => session.error)) return null;
   const pr = prState.items.find((item) => String(item.number) === number);
   if (!pr || !prState.fetchedAt || prState.inventoryError || Date.now() - prState.at >= PR_EVERY_MS) return null;
-  const wtItems = worktrees.filter(({ branch }) => branch === pr.headRef)
-    .map(({ branch, path }) => ({ branch, owner: inferOwner(baseName(path), sessions) }));
-  const owner = prOwner(pr, wtItems, sessions);
+  const owner = explicitPrOwners(sessions).get(pr.number) ?? null;
   const checks = pr.awaitingCheckRuns ? summarizeCi(null, 'unknown') : pr.checks;
   return { ...pr, owner, checks, hold: rules && holdFor({ ...pr, owner }, rules) };
 }
 
-function buildPrs(sessions, wtItems, nowMs) {
+function buildPrs(owners, nowMs) {
   return {
     fetchedAt: prState.fetchedAt,
     ageSec: prState.fetchedAt ? Math.max(0, Math.round((nowMs - prState.at) / 1000)) : null,
@@ -925,7 +944,7 @@ function buildPrs(sessions, wtItems, nowMs) {
     inventoryError: prState.inventoryError,
     ciError: prState.ciError,
     rateLimited: githubPollingPaused(),
-    items: prState.items.map((p) => ({ ...p, owner: prOwner(p, wtItems, sessions) })),
+    items: prState.items.map((p) => ({ ...p, owner: owners.get(p.number) ?? null })),
   };
 }
 
@@ -1566,9 +1585,8 @@ async function mqReadPlan() {
 const MQ_STATUS_RANK = { landing: 0, ready: 1, ci: 2, 'needs-work': 3, stacked: 4, held: 5 };
 const MQ_CI_ONLY_RE = /^(CI still running|GitHub still computing mergeability)/;
 
-async function buildMergeQueue(sessions, wtItems, prItems, locks) {
+async function buildMergeQueue(owners, prItems, locks) {
   const out = mqEmpty(null);
-  const own = (number, headRef) => { try { return prOwner({ number, headRef }, wtItems, sessions); } catch { return null; } };
 
   let nudge = null;
   try { nudge = JSON.parse(await readFile(MQ_NUDGE_FILE, 'utf8')); } catch { nudge = null; }
@@ -1591,7 +1609,7 @@ async function buildMergeQueue(sessions, wtItems, prItems, locks) {
   out.merged = mqMerged.items
     .filter((p) => Date.parse(p.mergedAt) >= dayStart)
     .sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt))
-    .map((p) => ({ number: p.number, title: p.title, owner: own(p.number, p.head), base: p.base, mergedAt: p.mergedAt, mergedBy: p.mergedBy, url: p.url }));
+    .map((p) => ({ number: p.number, title: p.title, owner: owners.get(p.number) ?? null, base: p.base, mergedAt: p.mergedAt, mergedBy: p.mergedBy, url: p.url }));
 
   const byHead = new Map();
   for (const p of prItems) if (p.headRef) byHead.set(p.headRef, p);
@@ -1713,14 +1731,15 @@ async function board() {
     : { ranAt: new Date(nowMs).toISOString(), ageSec: 0, mainFetchedAt: null, items: [], error: 'worktree scan not ready' };
   out.logStats = computeLogStats(idx, nowMs);
   out.timeline = computeTimeline(sessions, locks, nowMs);
-  out.prs = buildPrs(sessions, out.worktrees.items, nowMs);
+  const owners = explicitPrOwners(sessions);
+  out.prs = buildPrs(owners, nowMs);
   const cfRes = cfCache.peek();
   out.conflicts = cfRes.data
     ? { ...cfRes.data, ageSec: Math.max(0, Math.round((nowMs - cfRes.at) / 1000)) }
     : { ranAt: null, ageSec: null, gitVersion: null, error: null, pairsTested: 0, genuineCount: 0, viaMainCount: 0, pairs: [], cleanSessionPairs: [] };
   out.caches = { migrations: { ageSec: out.migrations.ageSec }, worktrees: { ageSec: out.worktrees.ageSec }, prs: { ageSec: out.prs.ageSec }, conflicts: { ageSec: out.conflicts.ageSec } };
   out.landingOrder = buildLandingOrder(out.hotFileOverlaps, out.prs, out.conflicts);
-  try { out.mergeQueue = await buildMergeQueue(sessions, out.worktrees.items, out.prs.items, locks); } catch (e) { out.mergeQueue = mqEmpty(String((e && e.message) || e).slice(0, 200)); }
+  try { out.mergeQueue = await buildMergeQueue(owners, out.prs.items, locks); } catch (e) { out.mergeQueue = mqEmpty(String((e && e.message) || e).slice(0, 200)); }
 
   const attention = [];
   // Run rules sequentially. Keep other sections usable and tell the operator

@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { CHAT_ROOT, HUMAN, PR_REPO } from './config.mjs';
 import { parsePrRateLimitDeadline, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { readLandingHold } from './pr-holds.mjs';
-import { checkPrReadiness, loadPrDependencies, PR_REPO_PATTERN } from './pr-readiness.mjs';
+import { checkPrReadiness, dependencySnapshot, loadPrDependencies, PR_REPO_PATTERN } from './pr-readiness.mjs';
 
 const run = promisify(execFile);
 const chatScript = fileURLToPath(new URL('../chat.sh', import.meta.url)).replaceAll('\\', '/');
@@ -214,27 +214,29 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
     .filter((pr) => pr && !pr.draft && typeof pr.owner === 'string' && slugPattern.test(pr.owner)
       && Number.isInteger(pr.number) && pr.number > 0 && pr.number <= 2147483647)
     .map((pr) => [String(pr.number), pr.owner]));
-  const dependencies = loadPrDependencies();
   const activeNotices = new Set(owned.keys());
   const verifiedReviews = new Set();
   for (const [number, owner] of owned) {
-    const { ready, line, findings, head, baseRef } = await checkPrReadiness(PR_REPO, number, {
+    const dependencies = loadPrDependencies();
+    const { ready, line, findings, head, baseRef, ci, hold } = await checkPrReadiness(PR_REPO, number, {
       request, requireCi: Boolean(ciFlag), dependencies,
       landingHold: (baseRef) => readLandingHold(holdsFile, { number, owner, baseRef }),
     });
+    const snapshot = { repo: PR_REPO, number, owner, head, ready, baseRef, ci, hold,
+      dependencies: dependencySnapshot(dependencies, PR_REPO, number) };
     const backingOff = state.rateLimitUntil > Date.now();
     // Publish each completed result before starting another PR. A rate limit
     // during later readiness checks still allows verified findings to be sent.
-    if ((!backingOff && !dashboardUnavailable) || findings !== null) {
-      const readyFor = ready ? { number, owner, head, baseRef } : null;
-      await notify(number, 'note', `@${owner} ${line.slice(0, 700)} https://github.com/${PR_REPO}/pull/${number}`, owner, readyFor);
+    if (head && ((!backingOff && !dashboardUnavailable) || findings !== null)) {
+      const text = ready ? line : `${line.slice(0, 700)} head=${head}`;
+      await notify(number, 'note', `@${owner} ${text} https://github.com/${PR_REPO}/pull/${number}`, snapshot);
     }
     if (findings !== null) verifiedReviews.add(number);
     for (const { id, login, url, advisory } of findings ?? []) {
       const key = `${number}:${id}`;
       activeNotices.add(key);
       const label = advisory ? `Advisory review findings from ${login} (same GitHub login as PR author)` : `Review findings from ${login}`;
-      await notify(key, 'note', `@${owner} ${label} on ${PR_REPO}#${number} ${url}`, owner);
+      await notify(key, 'note', `@${owner} ${label} on ${PR_REPO}#${number} ${url}`, snapshot);
     }
     if (dashboardUnavailable) throw new Error('dashboard backoff status is unavailable');
     if (backingOff) {
@@ -272,16 +274,17 @@ async function tick(args) {
     pendingCheckpoint = pendingCheckpoint.catch(() => {}).then(() => saveState(state));
     return pendingCheckpoint;
   };
-  const notify = async (key, kind, text, owner = null, readyFor = null) => {
+  const notify = async (key, kind, text, pr = null) => {
     const pending = state.deliveries[key];
     if (state.notices[key] === text) {
       delete state.deliveries[key];
       return;
     }
-    const sameNotice = pending?.text === text && pending.kind === kind && pending.slug === slug
-      && JSON.stringify(pending.readyFor ?? null) === JSON.stringify(readyFor);
+    // Recovery retired the old ID before re-evaluation. Rebind an identical
+    // message, including legacy pending records, only with the fresh proof.
+    const sameNotice = pending?.text === text && pending.kind === kind && pending.slug === slug;
     const id = sameNotice ? pending.retryId ?? pending.id : newDeliveryId();
-    const delivery = { id, slug, kind, text, owner, readyFor, requireCi: Boolean(ciFlag) };
+    const delivery = { id, slug, kind, text, pr, requireCi: Boolean(ciFlag) };
     state.deliveries[key] = delivery;
     await checkpoint();
     if (await post(key, delivery)) state.notices[key] = text;

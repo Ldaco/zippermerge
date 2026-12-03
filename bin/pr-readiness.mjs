@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { CHAT_ROOT, PR_REPO } from './config.mjs';
 import { connectionPages, queryRepository } from './github-pr-pages.mjs';
@@ -86,6 +87,14 @@ export function loadPrDependencies(chatRoot = CHAT_ROOT) {
   }
 }
 
+// A change to another PR, spelling, or list order does not change which
+// prerequisites must have merged for this PR.
+export function dependencySnapshot({ byPr, error }, repo, number) {
+  if (error) return { error };
+  const refs = byPr.get(`${repo.toLowerCase()}#${number}`) ?? [];
+  return { refs: [...new Set(refs.map((ref) => ref.toLowerCase()))].sort() };
+}
+
 async function fetchPullRequest(repo, number, query, cursor, request) {
   const data = await queryRepository(repo, query, cursor, ['-F', `number=${number}`], request);
   if (!data.pullRequest) throw new Error(`GitHub returned no pull request for ${repo}#${number}`);
@@ -99,11 +108,38 @@ function reviewHeadline(body) {
   return { verdict, reviewedHead };
 }
 
-async function summarizeReviews(reviewPages, head, prAuthor) {
+function activeFindings(findings, clearances, { repo, number, chatRoot }) {
+  const directory = path.join(chatRoot, 'state', 'review-clearances');
+  const active = [];
+  for (const finding of findings) {
+    let cleared = false;
+    for (const clearance of clearances) {
+      if (finding.reviewer !== clearance.reviewer || finding.submittedAt >= clearance.submittedAt) continue;
+      // GitHub gives each review's commit, but not the PR head at submission.
+      // Only a clearance observed on its own head can establish this record.
+      const identity = [repo.toLowerCase(), String(number), finding.reviewer, finding.id, finding.submittedAt,
+        clearance.id, clearance.commit, clearance.state, clearance.submittedAt];
+      const marker = path.join(directory, createHash('sha256').update(JSON.stringify(identity)).digest('hex'));
+      if (existsSync(marker)) {
+        cleared = true;
+      } else if (clearance.currentHead) {
+        // Independent CLI and coordinator processes can record the same fact
+        // concurrently. The empty file's creation is the entire observation.
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(marker, '', { flag: 'a' });
+        cleared = true;
+      }
+    }
+    if (!cleared) active.push(finding);
+  }
+  return active;
+}
+
+async function summarizeReviews(reviewPages, head, prAuthor, history) {
   const decisions = new Map();
   const changesRequestedBy = new Set();
   const findingsById = new Map();
-  const findingsClearedAt = new Map();
+  const clearances = [];
   const inlineCandidates = new Set();
   let bodyReviews = 0;
   for await (const reviews of reviewPages) {
@@ -119,11 +155,12 @@ async function summarizeReviews(reviewPages, head, prAuthor) {
       const advisory = reviewer === prAuthor;
       const body = review.body.trim();
       const { verdict, reviewedHead } = reviewHeadline(body);
-      const currentHead = review.commit?.oid === head;
+      const commit = review.commit?.oid;
+      const currentHead = commit === head;
       const clearanceComment = state === 'COMMENTED' && (verdict === 'approve' || verdict === 'no findings');
-      const matchesHeadline = reviewedHead === undefined || reviewedHead.toLowerCase() === head.toLowerCase();
+      const matchesHeadline = reviewedHead === undefined || reviewedHead.toLowerCase() === commit?.toLowerCase();
       const submittedAt = Date.parse(review.submittedAt);
-      const clearsFindings = reviewer && currentHead && (
+      const clearsFindings = reviewer && commit && (
         state === 'APPROVED' || (clearanceComment && matchesHeadline)
       );
       if (verdict === 'findings') {
@@ -133,7 +170,8 @@ async function summarizeReviews(reviewPages, head, prAuthor) {
         findingsById.set(review.id, { id: review.id, url: review.url, login: login ?? 'unknown reviewer', reviewer, submittedAt, advisory });
       } else if (clearsFindings) {
         if (!Number.isFinite(submittedAt)) throw new Error(`GitHub returned no submission time for a review by ${login}`);
-        findingsClearedAt.set(reviewer, Math.max(findingsClearedAt.get(reviewer) ?? -Infinity, submittedAt));
+        if (!review.id) throw new Error(`GitHub returned no ID for a clearance review by ${login}`);
+        clearances.push({ id: review.id, reviewer, commit, state, submittedAt, currentHead });
       }
 
       // A shared login can report findings, but cannot establish independent review.
@@ -159,12 +197,11 @@ async function summarizeReviews(reviewPages, head, prAuthor) {
   for (const { login, state } of decisions.values()) {
     if (state === 'CHANGES_REQUESTED') changesRequestedBy.add(login);
   }
-  const findings = [...findingsById.values()]
-    .filter(({ reviewer, submittedAt }) => submittedAt >= (findingsClearedAt.get(reviewer) ?? -Infinity));
+  const findings = activeFindings(findingsById.values(), clearances, history);
   return { bodyReviews, inlineCandidates, changesRequestedBy: [...changesRequestedBy], findings };
 }
 
-async function readReviewEvidence(repo, number, request) {
+async function readReviewEvidence(repo, number, request, chatRoot) {
   const fetchPage = (query, cursor) => fetchPullRequest(repo, number, query, cursor, request);
   const pr = await fetchPage(READINESS_QUERY);
   const author = pr.author?.login;
@@ -180,7 +217,7 @@ async function readReviewEvidence(repo, number, request) {
     });
   }
 
-  const reviews = await summarizeReviews(pages('reviews', REVIEWS_QUERY), head, author.toLowerCase());
+  const reviews = await summarizeReviews(pages('reviews', REVIEWS_QUERY), head, author.toLowerCase(), { repo, number, chatRoot });
   return { pr, head, reviews, threadPages: pages('reviewThreads', THREADS_QUERY) };
 }
 
@@ -226,25 +263,35 @@ async function checkReadiness({ pr, head, reviews, threadPages }, requireCi) {
 
 // A null findings value means the review history could not be verified. An
 // empty array means the history was verified and there are no active findings.
-export async function checkPrReadiness(repo, number, { request, requireCi, dependencies, landingHold }) {
+export async function checkPrReadiness(repo, number, { request, requireCi, dependencies, landingHold, chatRoot = CHAT_ROOT }) {
   const ref = `${repo}#${number}`;
   const blockers = dependencies.error ? [dependencies.error] : [];
   let findings = null;
+  let head = null;
+  let baseRef = null;
+  let ci = null;
+  let hold;
   try {
-    const evidence = await readReviewEvidence(repo, number, request);
+    const evidence = await readReviewEvidence(repo, number, request, chatRoot);
+    head = evidence.head;
+    baseRef = evidence.pr.baseRefName;
     findings = evidence.reviews.findings;
-    const { ci, realReviews, reasons } = await checkReadiness(evidence, requireCi);
+    const { ci: rollup, realReviews, reasons } = await checkReadiness(evidence, requireCi);
+    ci = rollup;
     blockers.push(...reasons);
     for (const dependency of dependencies.byPr.get(ref.toLowerCase()) ?? []) {
       const [dependencyRepo, dependencyNumber] = dependency.split('#');
       const dependencyPr = await fetchPullRequest(dependencyRepo, dependencyNumber, MERGED_QUERY, null, request);
       if (dependencyPr.merged !== true) blockers.push(`waits for ${dependency} to merge`);
     }
-    const hold = await landingHold?.(evidence.pr.baseRefName);
+    if (landingHold) {
+      hold = null; // Distinguish an unreadable rule file from an earlier check failing.
+      hold = await landingHold(baseRef);
+    }
     if (hold) blockers.push(errorReason(hold));
     if (!blockers.length) {
       return {
-        ready: true, head: evidence.head, baseRef: evidence.pr.baseRefName,
+        ready: true, head, baseRef, ci, hold,
         line: `READY ${ref} head=${evidence.head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`, findings,
       };
     }
@@ -252,7 +299,7 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
     if (error instanceof PrHeadChangedError) findings = null;
     blockers.push(errorReason(error));
   }
-  return { ready: false, line: `NOT READY ${ref} - ${blockers.join('; ')}`, findings };
+  return { ready: false, head, baseRef, ci, hold, line: `NOT READY ${ref} - ${blockers.join('; ')}`, findings };
 }
 
 export async function runPrReady(args, {
@@ -274,7 +321,7 @@ export async function runPrReady(args, {
   for (const number of numbers) {
     const verdict = dependencies.error
       ? { ready: false, line: `NOT READY ${target}#${number} - ${dependencies.error}` }
-      : await checkPrReadiness(target, number, { request, requireCi, dependencies });
+      : await checkPrReadiness(target, number, { request, requireCi, dependencies, chatRoot });
     stdout(verdict.line);
     if (!verdict.ready) exitCode = 1;
   }

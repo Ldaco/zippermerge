@@ -754,7 +754,14 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
   new)
     need $# 1
     slug=$1; valid_slug "$slug"
-    # A reader cannot advance its marker between a keyed post's stamp and append.
+    # Serialize this slug's reads through output and marker commit.
+    lock_gate "log-reader-$slug"
+    reader_gate_fd=$gate_fd
+    # A killed reader cannot run its EXIT trap. Only this slug's completed
+    # lock acquisition makes it safe to remove its abandoned snapshots.
+    for stale in "$D/.lastread/.$slug."??????????; do
+      if [[ -d "$stale" && ${stale##*.} != *[!a-zA-Z0-9]* ]]; then rm -rf -- "$stale"; fi
+    done
     lock_gate log-publication
     mark="$D/.lastread/$slug"; seen=""
     if [ -f "$mark" ]; then
@@ -779,9 +786,28 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
       newest=$b
       latest=$b${latest:+$'\n'$latest}
     done
+    if [ -z "$last" ] && [ ${#files[@]} -gt 20 ]; then files=("${files[@]:$(( ${#files[@]} - 20 ))}"); fi
+    if [ ${#files[@]} -gt 0 ]; then
+      snapshot=$(mktemp -d "$D/.lastread/.$slug.XXXXXXXXXX")
+      trap 'rm -rf -- "$snapshot"' EXIT
+      # Pin the selected records before archive can move them. A board whose
+      # log and markers are on different filesystems needs private copies.
+      # Keep each link command short enough for Git Bash on a large backlog.
+      for ((i = 0; i < ${#files[@]}; i += 32)); do
+        batch=("${files[@]:i:32}")
+        if ! ln -- "${batch[@]}" "$snapshot/" 2>/dev/null; then
+          for f in "${batch[@]}"; do
+            if [ ! -f "$snapshot/${f##*/}" ]; then
+              ln -- "$f" "$snapshot/" 2>/dev/null || cp -- "$f" "$snapshot/"
+            fi
+          done
+        fi
+      done
+      printf '%s\n' "$latest" > "$snapshot/marker"
+    fi
+    exec {gate_fd}>&-
     show_locks
     if [ ${#files[@]} -eq 0 ]; then echo "NOTHING NEW since ${last:-the start}"; exit 0; fi
-    if [ -z "$last" ] && [ ${#files[@]} -gt 20 ]; then files=("${files[@]:$(( ${#files[@]} - 20 ))}"); fi
     shown=0
     for f in "${files[@]}"; do
       b=${f##*/}
@@ -792,16 +818,16 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
         body && /^(=== |from:|kind:|at:|via:|re:|--- read up to |LOCK HELD:|LOCKS:|NOTHING NEW)/ { $0 = "  " $0 }
         { print }
         /^\r?$/ { body = 1 }
-      ' "$f"
+      ' "$snapshot/$b"
       echo
       shown=$((shown + 1))
     done
-    tmp=$(mktemp "$mark.XXXXXX")
-    trap 'rm -f -- "$tmp"' EXIT
-    printf '%s\n' "$latest" > "$tmp"
-    mv -f -- "$tmp" "$mark"
     if [ "$shown" -eq 0 ]; then echo "NOTHING NEW from other sessions"; fi
     echo "--- read up to log/$newest"
+    mv -f -- "$snapshot/marker" "$mark"
+    rm -rf -- "$snapshot"
+    trap - EXIT
+    exec {reader_gate_fd}>&-
     ;;
 
   board)

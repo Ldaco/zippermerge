@@ -206,16 +206,44 @@ test('new preserves its marker if the final output line fails', (t) => {
   ok('new', 'reader');
   writeFileSync(path.join(chat, 'log', '20000101T000001Z_writer_note.md'), 'retry this body\n');
   const bashEnv = path.join(chat, 'fail-output.sh').replaceAll('\\', '/');
-  writeFileSync(bashEnv, 'echo() { if [[ "$1" == "--- read up to log/"* ]]; then return 1; fi; builtin echo "$@"; }\n');
+  writeFileSync(bashEnv, 'echo() { if [[ "${1-}" == "--- read up to log/"* ]]; then builtin echo "footer failed" >&2; return 1; fi; builtin echo "$@"; }\n');
   const failed = spawnSync('bash', [script, 'new', 'reader'], {
     env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), BASH_ENV: bashEnv }, encoding: 'utf8',
   });
   assert.ifError(failed.error);
   assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /footer failed/);
   assert.match(failed.stdout, /retry this body/);
   assert.equal(readFileSync(marker, 'utf8').trim(), prior);
   assert.match(ok('new', 'reader'), /retry this body/);
   assert.match(ok('new', 'reader'), /NOTHING NEW/);
+});
+
+test('new reaps its own abandoned snapshot and retries hard links after an oversized command', (t) => {
+  const { chat, ok } = scratchBoard(t);
+  ok('new', 'reader');
+  const markers = path.join(chat, '.lastread');
+  const abandoned = '.reader.A1b2C3d4E5';
+  const other = '.another.A1b2C3d4E5';
+  for (const name of [abandoned, other]) {
+    mkdirSync(path.join(markers, name));
+    writeFileSync(path.join(markers, name, 'marker'), 'unfinished snapshot');
+  }
+  for (const suffix of ['a', 'b', 'c']) {
+    writeFileSync(path.join(chat, 'log', `20000101T000000Z_writer_${suffix}.md`), `selected ${suffix}\n`);
+  }
+  const bashEnv = path.join(chat, 'limited-link-command.sh').replaceAll('\\', '/');
+  writeFileSync(bashEnv, [
+    'ln() { [ "$#" -le 3 ] || return 1; command ln "$@"; }',
+    'cp() { builtin echo "individual hard links work" >&2; return 1; }',
+  ].join('\n'));
+  const result = spawnSync('bash', [script, 'new', 'reader'], {
+    env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), BASH_ENV: bashEnv }, encoding: 'utf8',
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  for (const suffix of ['a', 'b', 'c']) assert.ok(result.stdout.includes(`selected ${suffix}`));
+  assert.deepEqual(readdirSync(markers).sort(), [other, 'reader']);
 });
 
 test('a delivery ID publishes one log record and survives archival', (t) => {
