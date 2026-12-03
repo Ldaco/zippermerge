@@ -187,6 +187,8 @@ for (const [label, context, prefix] of [
 for (const [label, lines] of [
   ['indented paragraph continuation', ['`notify` at', '    `lib/check.mjs:12`.']],
   ['tabbed paragraph continuation', ['`notify` at', '\t`lib/check.mjs:12`.']],
+  ['a lazy continuation of a list paragraph', ['- `notify` at', '`lib/check.mjs:12`.']],
+  ['a lazy continuation of a quoted paragraph', ['> `notify` at', '`lib/check.mjs:12`.']],
   ['comment opener before a soft wrap in code', ['The literal `<!-- starts', 'here`. ' + liveCitation]],
   ['comment opener after a soft wrap in code', ['The literal `starts', 'with <!-- here`. ' + liveCitation]],
   ['shorter backticks inside a multiline code span', [
@@ -196,6 +198,12 @@ for (const [label, lines] of [
   ['longer backticks inside a multiline code span', [
     'The example `contains ``double backticks``',
     'and <!-- literally`. ' + liveCitation,
+  ]],
+  ['a backslash line continuation inside a code span', [
+    'The example ``printf %s \\', "'<!--'`` is literal. " + liveCitation,
+  ]],
+  ['two trailing spaces inside a code span', [
+    'The example ``printf %s  ', "'<!--'`` is literal. " + liveCitation,
   ]],
   ['backticks inside a soft-wrapped inline comment', [
     '`notify` <!-- ``copied sample',

@@ -172,6 +172,38 @@ test('matches tracked extensionless root fingerprints across path spellings and 
   assert.equal(treeLookups(), 1);
 });
 
+test('qualified fingerprints do not need a tree lookup for bare words in reproduction steps', (t) => {
+  const body = '## Steps\nSet `DEBUG` to `true`.\n\n<!-- zm-fp: chat.sh:new:first -->';
+  const { run, posts, treeLookups } = fixture(t, [[issue(1, '', { body }), markerSkips]], {}, { treeStatus: 'denied' });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.equal(treeLookups(), 0);
+  assert.deepEqual(posts(), [{ number: 9, body: 'possible duplicate of #1' }]);
+});
+
+test('unavailable file evidence cannot turn a bare filename into a symbol or hide a conflicting citation', (t) => {
+  const { run, posts } = fixture(t, [[
+    issue(1, '', { body: '## Where\n`chat.sh:55`, `Makefile`' }),
+    issue(2, '', { body: '## Where\n`chat.sh:99`, `Makefile`' }),
+    issue(3, 'tasks/run.sh:queue:first'),
+    issue(4, '', { body: '## Summary\n`tasks/run.sh queue` fails.\n\n## Where\n`Makefile:55`' }),
+  ]], {}, { treeStatus: 'denied' });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(posts(), []);
+});
+
+test('an explicit in binding to a qualified file still works without Contents access', (t) => {
+  const { run, posts } = fixture(t, [[
+    issue(1, '', { body: '## Where\n`notify` in `lib/check.mjs:55`' }),
+    issue(2, 'lib/check.mjs:notify:drop'),
+  ]], {}, { treeStatus: 'denied' });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }]);
+});
+
 for (const treeStatus of ['denied', 'truncated']) {
   test(`continues to historical #9 and #20 when root tree access is ${treeStatus}`, (t) => {
     const originals = historicalIssues.filter(({ number }) => number === 9 || number === 20);
