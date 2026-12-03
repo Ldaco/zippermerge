@@ -57,11 +57,13 @@ if (limit === 'saved-inventory') {
 }
 const checkpoint = path.join(CHAT_ROOT, 'state', 'coordinator-tick.json');
 let unresolvedFile;
+let unresolvedReads = 0;
 if (['persisted-read-errors', 'publication-owner'].includes(limit)) {
   for (const [module, method] of [[nativeFs, 'readFileSync'], [fs, 'readFile']]) {
     const read = module[method];
     module[method] = (file, ...args) => {
       if (file === unresolvedFile && (limit === 'persisted-read-errors' || method === 'readFile')) {
+        unresolvedReads++;
         throw Object.assign(new Error('unresolved board state entry'), { code: 'ENOENT' });
       }
       return read(file, ...args);
@@ -586,15 +588,14 @@ if (limit.startsWith('persisted-') || limit === 'typed-inventory-auth') {
       decisions, faults, aliased: CHAT_ROOT !== process.env.CHAT_DIR };
   }
 } else if (limit === 'publication-owner') {
-  const status = path.join(process.env.CHAT_DIR, 'status');
   function writeStatus(owner, fields) {
-    writeFileSync(path.join(status, owner + '.md'), '# ' + owner + '\n' + fields + '\n');
+    writeFileSync(path.join(statusDir, owner + '.md'), '# ' + owner + '\n' + fields + '\n');
   }
   writeStatus('old-owner', 'Worktrees/branches: old-tree -> feature\nPRs: #1 (open)');
   writeStatus('new-owner', 'Worktrees/branches: new-tree');
   await startup('open');
   const before = (await readBoard()).items[0].owner;
-  const state = path.join(process.env.CHAT_DIR, 'state');
+  const state = path.join(CHAT_ROOT, 'state');
   mkdirSync(state, { recursive: true });
   const holds = path.join(state, 'pr-holds.json');
   writeFileSync(holds, JSON.stringify({ byOwnerNonMainBase: { 'new-owner': 'wait on release' } }));
@@ -624,7 +625,7 @@ if (limit.startsWith('persisted-') || limit === 'typed-inventory-auth') {
   writeFileSync(holds, '{}');
   now += 5 * minute;
   const expired = await readPublication(1);
-  result = { before, cached, handedOff, refreshed, competing, unclaimed, byUrl, unknownHolds, expired };
+  result = { before, cached, handedOff, refreshed, competing, unclaimed, byUrl, unknownHolds, unresolvedReads, expired };
 } else if (limit === 'cached') {
   const before = (await readBoard()).rateLimited;
   now += 1000;
@@ -797,7 +798,7 @@ function runScenario(t, source) {
   const repo = path.join(root, 'repo');
   mkdirSync(path.join(chat, 'status'), { recursive: true });
   let chatDir = chat;
-  if (source === 'ownership-reads' && process.platform === 'win32') {
+  if (['ownership-reads', 'publication-owner'].includes(source) && process.platform === 'win32') {
     // A hosted runner's temporary directory can have a different canonical path.
     chatDir = path.join(root, 'chat-junction');
     symlinkSync(chat, chatDir, 'junction');
@@ -999,7 +1000,7 @@ test('merge queue withholds cached green and landing for ambiguous or incomplete
 });
 
 test('publication uses the unique explicit PRs claimant and that owner’s landing hold while the board is cached', (t) => {
-  const { before, cached, handedOff, refreshed, competing, unclaimed, byUrl, unknownHolds, expired } = runScenario(t, 'publication-owner');
+  const { before, cached, handedOff, refreshed, competing, unclaimed, byUrl, unknownHolds, unresolvedReads, expired } = runScenario(t, 'publication-owner');
   assert.equal(before, 'old-owner');
   assert.equal(cached, 'old-owner');
   assert.deepEqual([handedOff?.owner, handedOff?.hold], ['new-owner', 'hold: wait on release']);
@@ -1008,6 +1009,7 @@ test('publication uses the unique explicit PRs claimant and that owner’s landi
   assert.equal(unclaimed?.owner, null, 'a checkout, incidental mentions, and other-repository claims cannot assign this PR');
   assert.equal(byUrl?.owner, 'triage');
   assert.equal(byUrl.hold, 'hold: waiting for release');
+  assert.ok(unresolvedReads > 0, 'the dashboard must exercise the injected hold-file read error');
   assert.deepEqual(unknownHolds, [null, null, null], 'malformed or unreadable hold rules cannot confirm that the PR is free to land');
   assert.equal(expired, null, 'publication must withhold an expired inventory row');
 });
