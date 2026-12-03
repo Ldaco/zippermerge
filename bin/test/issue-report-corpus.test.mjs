@@ -29,8 +29,10 @@ const expected = new Map([
   [103, [workspace('addcapped'), workspace('mqqueuerow'), workspace('mqlandedbody')]],
   [119, [chat('new-marker'), chat('new')]],
   [127, [chat('warn_overlaps', '122-138')]],
+  [129, [chat('archive')]],
   [133, [record('bin/guard.mjs', 'MIG_RE', '14')]],
   [136, [chat('do_post', '140-155'), chat('new', '428-429')]],
+  [159, [chat('excl_write', '273'), chat('archive', '576'), chat('board', '465')]],
 ]);
 
 function sorted(records) {
@@ -46,11 +48,10 @@ test('every historical report has exactly one set of expected records', () => {
 function* variants(body) {
   yield ['original', body];
 
-  // These historical reports all open with Summary followed by Where.
+  // Move the second section to the front, including grouped reports without Where.
   const sections = body.split(/(?=^## )/m);
   assert.match(sections[0], /^## Summary\n/);
-  assert.match(sections[1], /^## Where\n/);
-  yield ['Where before Summary', [sections[1], sections[0], ...sections.slice(2)].join('')];
+  yield ['reordered sections', [sections[1], sections[0], ...sections.slice(2)].join('')];
 
   // Four backticks keep the triple-backtick reproduction in #20 inside the copy.
   yield ['fenced copy', [
@@ -107,4 +108,24 @@ test('#36 preserves distinct line evidence while coalescing repeated citations a
   const variant = body.replace('## Where\n', `## Where\n${citation}\n${citation}\n`);
   const wanted = [...expected.get(36), server('landingSuggestion', '830')];
   assert.deepEqual(sorted(issueRecords(variant)), sorted(wanted));
+});
+
+test('a filename in Summary cannot become the symbol on a different Where file', () => {
+  const body = '## Summary\n`CLAUDE.md` describes the command.\n\n## Where\n`chat.sh:55`';
+  assert.deepEqual(issueRecords(body, new Set(['chat.sh', 'CLAUDE.md'])), []);
+});
+
+test('a fenced example in a list cannot contribute a marker or hide the following Where', () => {
+  const body = '- ```markdown\n  <!-- zm-fp: fake.mjs:bogus:sample -->\n  ```\n\n## Where\n`real` in `chat.sh:8`';
+  assert.deepEqual(issueRecords(body), [chat('real', '8')]);
+});
+
+test('an inline comment leaves the surrounding failure statement intact', () => {
+  const body = '## Summary\n`tasks/run.sh queue` <!-- platform note --> fails.';
+  assert.deepEqual(issueRecords(body), [record('tasks/run.sh', 'queue')]);
+});
+
+test('an editor position and a following prose range cannot form a synthetic range', () => {
+  const body = '## Where\n`notify` at `lib/check.mjs:24:8` lines 10–14';
+  assert.deepEqual(issueRecords(body), [record('lib/check.mjs', 'notify', '24')]);
 });
