@@ -1,6 +1,3 @@
-const codeSpan = /(?<!`)(`+)(?!`)([\s\S]+?)(?<!`)\1(?!`)/u;
-const inlineToken = new RegExp(`${codeSpan.source}|([A-Za-z0-9_$]+)|[^\\s]`, 'gu');
-const proseText = /<!--|[^`<\n]+|[\s\S]/u;
 const fingerprint = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s<>]+:[^:\s<>]+:[^\s<>]+)[\t ]*-->[\t ]*$/;
 
 function normalize(text) {
@@ -13,17 +10,42 @@ function escapedAt(text, index) {
   return (index - start) % 2 === 1;
 }
 
+function codeSpans(text) {
+  const spans = new Map();
+  const nextRun = new Map();
+  for (const run of [...text.matchAll(/`+/g)].reverse()) {
+    const length = run[0].length;
+    // An escape quotes one opening tick. Inside code, every tick in a closing
+    // run counts, even when the preceding character is a backslash.
+    const start = run.index + (escapedAt(text, run.index) ? 1 : 0);
+    const width = run.index + length - start;
+    const close = nextRun.get(width);
+    if (close !== undefined) spans.set(start, { width, end: close + width });
+    nextRun.set(length, run.index);
+  }
+  return spans;
+}
+
 function* flush(state) {
   const text = normalize(state.text);
   state.text = '';
   state.afterHardBreak = false;
   if (!text) return;
-  const tokens = Array.from(text.matchAll(inlineToken), ({ 0: raw, 2: code, 3: word, index: start }) => ({
-    kind: code !== undefined ? 'code' : word !== undefined ? 'word' : 'punct',
-    value: code !== undefined ? code.trim() : raw,
-    start,
-    end: start + raw.length,
-  }));
+  const tokens = [];
+  const spans = codeSpans(text);
+  const plain = /([A-Za-z0-9_$]+)|(\s+)|[^\s]/yu;
+  while (plain.lastIndex < text.length) {
+    const start = plain.lastIndex;
+    const span = spans.get(start);
+    if (span) {
+      const value = text.slice(start + span.width, span.end - span.width).trim();
+      tokens.push({ kind: 'code', value, start, end: span.end });
+      plain.lastIndex = span.end;
+    } else {
+      const [value, word, space] = plain.exec(text);
+      if (!space) tokens.push({ kind: word ? 'word' : 'punct', value, start, end: plain.lastIndex });
+    }
+  }
   yield { section: state.section, text, tokens };
 }
 
@@ -73,7 +95,8 @@ function* prose(rows, state) {
     source += row.text + '\n';
     if (row.hardBreak) hardBreaks.add(source.length - 1);
   }
-  const inline = new RegExp(`${codeSpan.source}|${proseText.source}`, 'yu');
+  const spans = codeSpans(source);
+  const inline = /<!--|[^`<\n]+|[\s\S]/yu;
   while (inline.lastIndex < source.length) {
     // Only an exposed newline ends a hard break. Inside code or a comment,
     // the inline token has already consumed it along with its surrounding text.
@@ -94,6 +117,12 @@ function* prose(rows, state) {
       yield* flush(state);
       yield { fingerprint: row.marker };
       inline.lastIndex += row.text.length + 1;
+      continue;
+    }
+    const span = spans.get(inline.lastIndex);
+    if (span) {
+      state.text += source.slice(inline.lastIndex, span.end);
+      inline.lastIndex = span.end;
       continue;
     }
     const match = inline.exec(source);

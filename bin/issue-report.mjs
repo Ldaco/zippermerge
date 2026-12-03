@@ -44,10 +44,12 @@ function listAfter(tokens, start, accepts) {
   while (end + 1 < tokens.length) {
     let next = end + 1;
     if (listSeparator(tokens[next])) next++;
-    if (conjunction(tokens[next])) next++;
+    const final = conjunction(tokens[next]);
+    if (final) next++;
     if (next === end + 1 || !accepts(tokens[next], next)) break;
     members.push(tokens[next]);
     end = next;
+    if (final) break;
   }
   return { members, end };
 }
@@ -132,11 +134,11 @@ function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCite
   const consumed = new Set();
   const isSymbol = (token, namedByPreposition) => !consumed.has(token) && symbolToken(token, trackedPaths, namedByPreposition);
   const isFile = (token) => token?.ref?.symbol === null && !consumed.has(token) && fileEvidence(token.path, trackedPaths) === true;
-  const orient = (left, right) => {
+  const pairedFile = (left, right) => {
     const fileFirst = isFile(left) && isSymbol(right);
     const fileLast = isFile(right) && isSymbol(left);
     if (fileFirst === fileLast) return null;
-    return fileFirst ? [left, right] : [right, left];
+    return fileFirst ? left : right;
   };
   const bind = (file, symbols) => {
     // A single range applies to the whole group. Equal-length lists pair in
@@ -152,23 +154,65 @@ function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCite
     consumed.add(file);
     for (const symbol of symbols) consumed.add(symbol);
   };
+  // Read "one, two and three in file" back from the binding. Leave a
+  // preceding file's explicitly attached symbol in its own clause.
+  const symbolsBefore = (end, directed = false) => {
+    const members = [tokens[end]];
+    let start = end;
+    while (start > 1) {
+      let previous = start - 1;
+      if (conjunction(tokens[previous])) previous--;
+      if (listSeparator(tokens[previous])) previous--;
+      if (previous === start - 1 || !isSymbol(tokens[previous], directed)) break;
+      const separator = tokens[previous - 1];
+      // "first and second, third and fourth" contains two complete lists.
+      if (conjunction(separator) || isFile(separator) || (separator?.kind === 'punct' &&
+          bindingPunctuation.test(separator.value) && isFile(tokens[previous - 2]))) break;
+      members.push(tokens[previous]);
+      start = previous;
+    }
+    return members.reverse();
+  };
+
+  // A located file followed by (expression in symbol) names the enclosing
+  // function. A property expression such as items.length can resemble a path.
+  const enclosingSymbol = (index) => {
+    const file = tokens[index - 1];
+    const open = tokens[index];
+    if (open.kind !== 'punct' || open.value !== '(' || !isFile(file) || !file.lines.length) return null;
+    const [expression, inWord, symbol, close] = tokens.slice(index + 1, index + 5);
+    if (expression?.kind !== 'code' || inWord?.kind !== 'word' || !/^in$/i.test(inWord.value) ||
+        close?.kind !== 'punct' || close.value !== ')') return null;
+    const ref = expression.ref;
+    if (ref && (ref.line !== null || ref.symbol !== null || expression.path.includes('/') || trackedPaths.has(ref.file) === true)) return null;
+    return isSymbol(symbol, true) ? symbol : null;
+  };
 
   if (block.section === 'where') {
-    // symbol (in | at) file takes precedence over punctuation between clauses.
+    // Explicit bindings take precedence over punctuation between clauses.
     for (let i = 1; i + 1 < tokens.length; i++) {
-      if (tokens[i].kind === 'word' && /^(in|at)$/i.test(tokens[i].value) &&
-          isFile(tokens[i + 1]) && isSymbol(tokens[i - 1], true)) bind(tokens[i + 1], [tokens[i - 1]]);
+      const left = tokens[i - 1];
+      const separator = tokens[i];
+      const right = tokens[i + 1];
+      const enclosing = enclosingSymbol(i);
+      if (enclosing) {
+        bind(left, [enclosing]);
+        consumed.add(right);
+        continue;
+      }
+      const directed = separator.kind === 'word' && /^(in|at)$/i.test(separator.value);
+      if ((directed || (separator.kind === 'punct' && separator.value === '@')) &&
+          isFile(right) && isSymbol(left, directed)) bind(right, symbolsBefore(i - 1, directed));
     }
 
     // file (symbol, ...) or symbol (file). Some historical reports start a
     // parenthesized description with one symbol followed by ordinary prose.
     for (let i = 1; i + 1 < tokens.length; i++) {
       if (tokens[i].kind !== 'punct' || tokens[i].value !== '(') continue;
-      const pair = orient(tokens[i - 1], tokens[i + 1]);
-      if (!pair) continue;
-      const [file, symbol] = pair;
+      const file = pairedFile(tokens[i - 1], tokens[i + 1]);
+      if (!file) continue;
       if (file === tokens[i + 1]) {
-        bind(file, [symbol]);
+        bind(file, symbolsBefore(i - 1));
         continue;
       }
       bind(file, listAfter(tokens, i + 1, (t) => isSymbol(t)).members);
@@ -189,11 +233,10 @@ function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCite
       const separator = tokens[i + 1];
       const right = separator.kind === 'punct' && bindingPunctuation.test(separator.value) ? tokens[i + 2] : separator;
       if (right?.kind !== 'code') continue;
-      const pair = orient(left, right);
-      if (!pair) continue;
-      const [file, symbol] = pair;
+      const file = pairedFile(left, right);
+      if (!file) continue;
       const start = right === separator ? i + 1 : i + 2;
-      bind(file, file === left ? listAfter(tokens, start, continuesList).members : [symbol]);
+      bind(file, file === left ? listAfter(tokens, start, continuesList).members : symbolsBefore(i));
     }
   } else {
     // A grouped finding can label a line-backed citation with a bold name.
@@ -221,10 +264,13 @@ function paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCite
 
 // Only the opening paragraph can identify a Summary command. Use visible prose
 // tokens so a quoted example cannot supply evidence of failure.
-function summaryEvidence(tokens, trackedPaths) {
-  const index = tokens[0]?.kind === 'word' && /^running$/i.test(tokens[0].value) ? 1 : 0;
+function summaryEvidence(text, tokens, trackedPaths) {
+  const index = tokens.findIndex((token) => token.kind === 'code');
   const leading = tokens[index];
-  if (leading?.kind !== 'code') return {};
+  if (!leading) return {};
+  const prefix = text.slice(0, leading.start).trim();
+  if (/^(?:since|after)\s+(?:(?:pr|issue|pull request)\s+)?#\d+\s*,?$/i.test(prefix)) return { subject: leading };
+  if (prefix && !/^running$/i.test(prefix)) return {};
   const words = leading.value.split(/\s+/);
   if (/^(bash|sh)$/.test(words[0])) words.shift();
   if (words.length < 2) return { subject: index === 0 ? leading : null };
@@ -268,7 +314,7 @@ export function issueRecords(body, trackedPaths = new Set()) {
       continue;
     }
     const tokens = citationTokens(block);
-    if (block.section === 'summary' && !summary) summary = summaryEvidence(tokens, trackedPaths);
+    if (block.section === 'summary' && !summary) summary = summaryEvidence(block.text, tokens, trackedPaths);
     const records = paragraphRecords(block, tokens, trackedPaths, unverifiedFiles, lineCited);
     if (block.section === 'where') where.push(...records);
     else explicit.push(...records.filter((r) => r.symbol));

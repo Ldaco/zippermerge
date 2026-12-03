@@ -1,4 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { issueRecords } from './issue-report.mjs';
 
 const pageSize = 100;
@@ -66,10 +69,78 @@ function repositoryPaths(repo) {
   };
 }
 
+function denialDirectory(repo) {
+  const stateRoot = process.env.ZM_ISSUE_DUPLICATES_STATE_DIR || join(
+    process.env.XDG_STATE_HOME || process.env.LOCALAPPDATA || join(homedir(), '.local', 'state'),
+    'zippermerge', 'issue-duplicates',
+  );
+  const host = process.env.GH_HOST || 'github.com';
+  return join(stateRoot, encodeURIComponent(`${host}/${repo}`.toLowerCase()));
+}
+
+function failureMessage(error) {
+  return error.stderr?.trim() || error.message;
+}
+
+function deniedPost(error) {
+  const response = String(error.stdout ?? '');
+  const [headers, ...body] = response.split(/\r?\n\r?\n/);
+  const message = [failureMessage(error), ...body].join('\n');
+  const status = /^HTTP\/\S+ (\d{3})\b/.exec(headers)?.[1] ?? /\bHTTP (\d{3})\b/.exec(message)?.[1];
+  // GitHub also returns 403 for rate limits. An explicit retry signal takes
+  // precedence over the status when deciding whether to remember this pair.
+  if (/^(?:retry-after:|x-ratelimit-remaining:\s*0\s*$)/im.test(headers) ||
+      /rate[ -]?limit|abuse detection|temporarily blocked/i.test(message)) return false;
+  return status === '403' || status === '410' || status === '423' ||
+    (status === '422' && /\blocked\b/i.test(message));
+}
+
+function postMissingComments(endpoint, number, missing, directory) {
+  const comments = `${endpoint}/${number}/comments`;
+  try {
+    for (const body of list(comments, commentProjection)) {
+      missing.delete(body?.trim());
+      if (!missing.size) return;
+    }
+  } catch (error) {
+    console.error(`Could not read comments on #${number}: ${failureMessage(error)}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  for (const [message, earlier] of missing) {
+    const marker = join(directory, `${number}-${earlier}.denied`);
+    if (existsSync(marker)) {
+      console.error(`Skipping comment on #${number} for #${earlier} after a previous denial. Remove ${marker} to retry.`);
+      process.exitCode = 1;
+      continue;
+    }
+    try {
+      github(comments, '--method', 'POST', '-f', `body=${message}`, '--include');
+    } catch (error) {
+      console.error(`Could not comment on #${number} for #${earlier}: ${failureMessage(error)}`);
+      process.exitCode = 1;
+      if (deniedPost(error)) {
+        try {
+          mkdirSync(directory, { recursive: true, mode: 0o700 });
+          // One empty file per pair avoids lost updates between scanner runs.
+          writeFileSync(marker, '', { flag: 'a', mode: 0o600 });
+          console.error(`Recorded denied pair. Remove ${marker} to retry.`);
+        } catch (stateError) {
+          console.error(`Could not record the denial for #${number} and #${earlier}: ${stateError.message}`);
+        }
+      }
+    }
+  }
+}
+
 function scan(repo, comment) {
   const endpoint = `repos/${repo}/issues`;
-  const issues = list(`${endpoint}?state=open&sort=created&direction=asc`, issueProjection);
+  // Closing or reopening an issue does not change its position in this list.
+  // Apply the open-state filter after fetching each creation-ordered page.
+  const issues = list(`${endpoint}?state=all&sort=created&direction=asc`, issueProjection);
   const trackedPaths = repositoryPaths(repo);
+  const directory = comment && denialDirectory(repo);
   // Retain only match records across pages. Sorting these preserves output and
   // comment order even when a later page contains an earlier issue number.
   const reports = new Map();
@@ -97,21 +168,14 @@ function scan(repo, comment) {
       issuesByLocation.set(key, earlierIssues);
     }
 
-    const messages = [];
+    const messages = new Map();
     for (const [earlier, sharedLocations] of [...matches].sort(([a], [b]) => a - b)) {
       const message = `possible duplicate of #${earlier}`;
       console.log(`#${number} ${message} (${sharedLocations.join(', ')})`);
-      messages.push(message);
+      messages.set(message, earlier);
     }
 
-    if (!comment || messages.length === 0) continue;
-    const comments = `${endpoint}/${number}/comments`;
-    const missing = new Set(messages);
-    for (const body of list(comments, commentProjection)) {
-      missing.delete(body?.trim());
-      if (!missing.size) break;
-    }
-    for (const message of missing) github(comments, '--method', 'POST', '-f', `body=${message}`);
+    if (comment && messages.size) postMissingComments(endpoint, number, messages, directory);
   }
 }
 
@@ -123,7 +187,7 @@ if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || options.length > 1 || (options.len
   try {
     scan(repo, options[0] === '--comment');
   } catch (error) {
-    console.error(`Issue duplicate scan failed: ${error.stderr?.trim() || error.message}`);
+    console.error(`Issue duplicate scan failed: ${failureMessage(error)}`);
     process.exitCode = 1;
   }
 }
