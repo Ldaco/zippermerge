@@ -1,14 +1,23 @@
 import { readFile } from 'node:fs/promises';
 
-export async function readLandingHold(file, pr) {
-  let rules;
+export async function readHoldRules(file) {
   try {
-    rules = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+    const rules = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+    const isMap = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+    if (!isMap(rules) || ('byNumber' in rules && !isMap(rules.byNumber))
+      || ('byOwnerNonMainBase' in rules && !isMap(rules.byOwnerNonMainBase))
+      || ('notHeld' in rules && !Array.isArray(rules.notHeld))) {
+      throw new Error('invalid landing hold rules');
+    }
+    return rules;
   } catch (error) {
-    if (error.code === 'ENOENT') return '';
+    if (error.code === 'ENOENT') return {};
     throw new Error(`cannot read pr-holds.json: ${error.message}`);
   }
-  return holdFor(pr, rules);
+}
+
+export async function readLandingHold(file, pr) {
+  return holdFor(pr, await readHoldRules(file));
 }
 
 // Rules from state/pr-holds.json. Explicit PR holds take priority over

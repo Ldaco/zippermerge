@@ -47,12 +47,25 @@ function newDeliveryId() {
 }
 
 async function restoreDeliveredNotices(state) {
-  for (const [key, { id, slug, kind, text }] of Object.entries(state.deliveries)) {
+  const pending = Object.entries(state.deliveries);
+  if (!pending.length) return;
+  // Under the publication gate, retire the IDs before inspecting the log.
+  // Keep their nonces for retries. A publisher that acquired the gate first
+  // has finished its append; a later one cannot append with a retired ID.
+  const receipts = pending.map(([key, delivery]) => {
+    const { slug, kind, text } = delivery;
+    const id = delivery.id ?? delivery.retryId;
     const match = /^(?:\d{8}T\d{6}Z-)?(\d{1,39})$/.exec(id);
     if (!match || !slugPattern.test(slug) || !['note', 'alert'].includes(kind) || typeof text !== 'string') {
       throw new Error('invalid pending coordinator notice');
     }
-    const suffix = `_${slug}_${kind}-${match[1]}.md`;
+    delivery.retryId = id;
+    delete delivery.id;
+    return { key, id, slug, kind, text, suffix: `_${slug}_${kind}-${match[1]}.md` };
+  });
+  await saveState(state);
+  let lastAppend = 0;
+  for (const { key, id, slug, kind, text, suffix } of receipts) {
     for (const directory of ['log', 'log/archive']) {
       let content;
       try {
@@ -69,9 +82,14 @@ async function restoreDeliveredNotices(state) {
       }
       state.notices[key] = text;
       delete state.deliveries[key];
+      lastAppend = Math.max(lastAppend, Date.parse(/^at: (.*)$/m.exec(content)?.[1]) || 0);
       break;
     }
   }
+  // chat new sorts records by their second-resolution filename, then nonce.
+  // A correction must sort after a recovered receipt even with a smaller nonce.
+  const now = Date.now();
+  if (lastAppend === now - now % 1000) await delay(lastAppend + 1000 - now);
 }
 
 function forgetNotice(state, key) {
@@ -257,15 +275,13 @@ async function tick(args) {
   const notify = async (key, kind, text, owner = null, readyFor = null) => {
     const pending = state.deliveries[key];
     if (state.notices[key] === text) {
-      if (pending) {
-        delete state.deliveries[key];
-        await checkpoint();
-      }
+      delete state.deliveries[key];
       return;
     }
     const sameNotice = pending?.text === text && pending.kind === kind && pending.slug === slug
       && JSON.stringify(pending.readyFor ?? null) === JSON.stringify(readyFor);
-    const delivery = { id: sameNotice ? pending.id : newDeliveryId(), slug, kind, text, owner, readyFor };
+    const id = sameNotice ? pending.retryId ?? pending.id : newDeliveryId();
+    const delivery = { id, slug, kind, text, owner, readyFor, requireCi: Boolean(ciFlag) };
     state.deliveries[key] = delivery;
     await checkpoint();
     if (await post(key, delivery)) state.notices[key] = text;

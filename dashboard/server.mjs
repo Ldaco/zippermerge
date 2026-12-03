@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { CHAT_ROOT, HUMAN, MIG_DIR, PR_REPO, REPO, canonicalPath } from '../bin/config.mjs';
 import { openPullRequestPages, PR_RATE_LIMIT_BACKOFF_MS, PR_RATE_LIMIT_HEADER, requestPrApi } from '../bin/github-pr-pages.mjs';
 import { ciBlocker, summarizeCi } from '../bin/pr-ci.mjs';
-import { holdFor } from '../bin/pr-holds.mjs';
+import { holdFor, readHoldRules } from '../bin/pr-holds.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = CHAT_ROOT;
 // Random per-process token embedded in served HTML; required by POST /api/post. Never logged.
@@ -804,7 +804,7 @@ async function listOpenPrs() {
   return prs.reverse(); // The dashboard lists newest first.
 }
 
-async function fetchCheckRuns(sha) {
+async function fetchCheckRuns(sha, onPartial) {
   const pageSize = 100;
   const runs = [];
   const ids = new Set();
@@ -822,6 +822,7 @@ async function fetchCheckRuns(sha) {
       runs.push(run);
     }
     if (runs.length === total) return runs;
+    onPartial(runs);
   }
 }
 
@@ -847,7 +848,7 @@ async function refreshPrs() {
     prState.items = base.map((pr) => {
       const previous = previousByNumber.get(pr.number);
       const checks = pr.sha && previous?.sha === pr.sha ? previous.checks : summarizeCi(null);
-      return { ...pr, checks };
+      return { ...pr, checks, awaitingCheckRuns: true };
     });
     prState.fetchedAt = new Date().toISOString();
     prState.at = Date.now();
@@ -856,17 +857,16 @@ async function refreshPrs() {
     try {
       await pooled(prState.items, 4, async (pr) => {
         if (!pr.sha) return;
-        const incomplete = (error) => {
-          pr.checks = summarizeCi(null);
-          return recordCiError(error);
-        };
-        try {
-          const runs = await fetchCheckRuns(pr.sha).catch(incomplete);
-          const status = await fetchCommitStatus(pr.sha).catch(incomplete);
-          pr.checks = summarizeCi(runs, status ?? 'unknown');
-        } catch (error) {
-          incomplete(error);
-        }
+        let partialRuns = null;
+        const runs = await fetchCheckRuns(pr.sha, (page) => {
+          partialRuns = page;
+          pr.checks = summarizeCi(page, 'unknown', false);
+          pr.awaitingCheckRuns = false;
+        }).catch(recordCiError);
+        pr.checks = summarizeCi(runs ?? partialRuns, 'unknown', runs !== null);
+        pr.awaitingCheckRuns = false;
+        const status = await fetchCommitStatus(pr.sha).catch(recordCiError);
+        pr.checks = summarizeCi(runs ?? partialRuns, status ?? 'unknown', runs !== null);
       });
     } catch (error) {
       recordCiError(error);
@@ -902,15 +902,19 @@ function prOwner(pr, wtItems, sessions) {
 }
 
 async function publicationPr(number) {
-  // The board snapshot and worktree scan both cache assignments. Read only
-  // the inputs to prOwner here, without starting another GitHub request.
-  const [sessions, worktrees] = await Promise.all([buildSessions(), listWorktrees()]);
+  // Read the local assignment and hold inputs together. Sample the latest
+  // head and CI evidence after those reads, without another GitHub request.
+  const [sessions, worktrees, rules] = await Promise.all([
+    buildSessions(), listWorktrees(), readHoldRules(MQ_HOLDS_FILE).catch(() => null),
+  ]);
   if (sessions.some((session) => session.error)) return null;
   const pr = prState.items.find((item) => String(item.number) === number);
-  if (!pr || !prState.fetchedAt || prState.inventoryError) return null;
+  if (!pr || !prState.fetchedAt || prState.inventoryError || Date.now() - prState.at >= PR_EVERY_MS) return null;
   const wtItems = worktrees.filter(({ branch }) => branch === pr.headRef)
     .map(({ branch, path }) => ({ branch, owner: inferOwner(baseName(path), sessions) }));
-  return { ...pr, owner: prOwner(pr, wtItems, sessions) };
+  const owner = prOwner(pr, wtItems, sessions);
+  const checks = pr.awaitingCheckRuns ? summarizeCi(null, 'unknown') : pr.checks;
+  return { ...pr, owner, checks, hold: rules && holdFor({ ...pr, owner }, rules) };
 }
 
 function buildPrs(sessions, wtItems, nowMs) {

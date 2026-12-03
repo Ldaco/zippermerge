@@ -95,7 +95,18 @@ cp.execFile = (cmd, args, opts, cb) => {
         if (secondCiPass) { checks.set('status-' + sha, () => send(body)); return; }
         return send(body);
       }
-      const conclusion = secondCiPass ? { 1: 'failure', 2: null, 3: 'success' }[sha] : 'success';
+      if (secondCiPass && sha === '1') {
+        if (endpoint.endsWith('&page=2')) {
+          checks.set('page-2', () => send({}, 502, '', 'HTTP 502'));
+          return;
+        }
+        const page = Array.from({ length: 100 }, (_, i) => ({
+          id: i + 1, status: 'completed', conclusion: i === 0 ? 'failure' : 'success',
+        }));
+        checks.set('runs-1', () => send({ total_count: 101, check_runs: page }));
+        return;
+      }
+      const conclusion = secondCiPass && sha === '2' ? null : 'success';
       const run = { id: Number(sha), status: conclusion ? 'completed' : 'in_progress', conclusion };
       const reply = () => send({ total_count: 1, check_runs: [run] });
       if (secondCiPass) { checks.set('runs-' + sha, reply); return; }
@@ -183,9 +194,11 @@ if (limit === 'inflight-ci') {
   await fire(timeouts.get(5 * minute));
   const beforeRuns = await readChecks();
   await finish('runs');
+  const whilePageOpen = (await readPublication(1)).checks;
+  await fire(checks.get('page-2'));
   const beforeStatus = await readChecks();
   await finish('status');
-  result = { before, beforeRuns, beforeStatus, after: await readChecks() };
+  result = { before, beforeRuns, whilePageOpen, beforeStatus, after: await readChecks() };
 } else if (limit === 'publication-owner') {
   const status = path.join(process.env.CHAT_DIR, 'status');
   mkdirSync(status);
@@ -202,8 +215,20 @@ if (limit === 'inflight-ci') {
   featureWorktree = null;
   writeStatus('old-owner', 'Worktrees/branches: old-tree');
   writeStatus('triage', 'Current: working on #1');
+  const state = path.join(process.env.CHAT_DIR, 'state');
+  mkdirSync(state, { recursive: true });
+  const holds = path.join(state, 'pr-holds.json');
+  writeFileSync(holds, JSON.stringify({ byNumber: { 1: 'waiting for release' } }));
   const byMention = await readPublication(1);
-  result = { before, cached, byBranch, byMention };
+  const unknownHolds = [];
+  for (const invalid of ['{', '{"byNumber":[]}']) {
+    writeFileSync(holds, invalid);
+    unknownHolds.push((await readPublication(1)).hold);
+  }
+  writeFileSync(holds, '{}');
+  now += 5 * minute;
+  const expired = await readPublication(1);
+  result = { before, cached, byBranch, byMention, unknownHolds, expired };
 } else if (limit === 'cached') {
   const before = (await readBoard()).rateLimited;
   now += 1000;
@@ -369,19 +394,26 @@ test('a cached board response exposes the current backoff when it starts and exp
 });
 
 test('publication sees a reassigned branch and an updated PR mention while the board is cached', (t) => {
-  const { before, cached, byBranch, byMention } = runScenario(t, 'publication-owner');
+  const { before, cached, byBranch, byMention, unknownHolds, expired } = runScenario(t, 'publication-owner');
   assert.equal(before, 'old-owner');
   assert.equal(cached, 'old-owner');
   assert.equal(byBranch?.owner, 'new-owner', 'publication must prefer the current branch owner over the old status mention');
+  assert.equal(byBranch.hold, '');
   assert.equal(byMention?.owner, 'triage', 'publication must read the current status when no worktree has the head branch');
+  assert.equal(byMention.hold, 'hold: waiting for release');
+  assert.deepEqual(unknownHolds, [null, null], 'malformed hold rules cannot confirm that the PR is free to land');
+  assert.equal(expired, null, 'publication must withhold an expired inventory row');
 });
 
 test('publication sees failed and pending same-head reruns before combined status completes', (t) => {
-  const { before, beforeRuns, beforeStatus, after } = runScenario(t, 'publication-ci');
+  const { before, beforeRuns, whilePageOpen, beforeStatus, after } = runScenario(t, 'publication-ci');
   const conclusions = (rows) => rows.map((checks) => checks.conclusion);
   const blockers = (rows) => rows.map((checks) => ciBlocker(checks, { blockUnknown: false })?.state ?? null);
   assert.deepEqual(conclusions(before), ['success', 'success', 'success']);
+  assert.equal(whilePageOpen.conclusion, 'failure', 'publication must report a failed run before the next page arrives');
   assert.deepEqual(blockers(beforeStatus).slice(0, 2), ['failure', 'pending']);
+  assert.deepEqual(beforeStatus.map((checks) => checks.commitStatus), ['unknown', 'unknown', 'unknown']);
+  assert.deepEqual(beforeStatus.map((checks) => checks.checkRuns), ['failure', 'pending', 'success']);
   assert.equal(beforeStatus[2].conclusion, 'unknown', 'green runs alone cannot confirm the combined status');
   assert.deepEqual(conclusions(beforeRuns), ['unknown', 'unknown', 'unknown'], 'the previous pass cannot confirm a rerun');
   assert.deepEqual(conclusions(after), ['failure', 'pending', 'success']);

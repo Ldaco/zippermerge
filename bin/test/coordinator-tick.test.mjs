@@ -22,6 +22,7 @@ function scratchBoard(t) {
     import { syncBuiltinESMExports } from 'node:module';
     import os from 'node:os';
     import path from 'node:path';
+    import { readLandingHold } from '${new URL('../pr-holds.mjs', import.meta.url).href}';
 
     const mode = process.env.TEST_COORDINATOR_MODE;
     const root = process.env.CHAT_DIR;
@@ -49,7 +50,11 @@ function scratchBoard(t) {
           ...(publication && posting && 'ownerBeforePost' in replay && { owner: replay.ownerBeforePost }),
           ...(publication && posting && 'checksBeforePost' in replay && { checks: replay.checksBeforePost ?? undefined }),
         }));
-        if (publication) return Response.json({ pr: items.find((pr) => String(pr.number) === publication) ?? null });
+        if (publication) {
+          const pr = items.find((pr) => String(pr.number) === publication);
+          const hold = pr && await readLandingHold(path.join(root, 'state', 'pr-holds.json'), pr).catch(() => null);
+          return Response.json({ pr: pr ? { ...pr, hold } : null });
+        }
         return Response.json({ ...replay.board, prs: { ...prs, items } }, { headers: replay.headers });
       }
       const startup = path.join(root, 'board-started');
@@ -62,7 +67,7 @@ function scratchBoard(t) {
         number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false,
         sha: 'a'.repeat(40), baseRef: 'main', checks: ${JSON.stringify(successfulChecks)},
       };
-      if (publication) return Response.json({ pr });
+      if (publication) return Response.json({ pr: { ...pr, hold: '' } });
       return Response.json({ meta: { stale: mode === 'stale-owner' }, prs: {
         fetchedAt: new Date().toISOString(), rateLimited: mode === 'board-backoff',
         items: [pr],
@@ -181,8 +186,9 @@ function scratchBoard(t) {
       throw error;
     }
   }
-  function run(mode = '', env = {}) {
-    const result = spawnSync(process.execPath, [tick, 'coordinator', '--require-ci'], {
+  function run(mode = '', env = {}, requireCi = true) {
+    const args = requireCi ? [tick, 'coordinator', '--require-ci'] : [tick, 'coordinator'];
+    const result = spawnSync(process.execPath, args, {
       cwd: root, timeout: 20000, encoding: 'utf8', windowsHide: true,
       env: {
         ...process.env, CHAT_DIR: root, ZM_HUMAN: 'human', ZM_PR_REPO: 'example/repo',
@@ -200,7 +206,7 @@ function scratchBoard(t) {
     assert.equal(result.status, 0, result.stderr);
     return result;
   }
-  const replay = (input) => run('', { TEST_COORDINATOR_REPLAY: JSON.stringify(input) });
+  const replay = (input, requireCi) => run('', { TEST_COORDINATOR_REPLAY: JSON.stringify(input) }, requireCi);
   function runChat(args, input) {
     const result = spawnSync('bash', [chatScript, ...args], {
       cwd: root, encoding: 'utf8', windowsHide: true,
@@ -333,10 +339,10 @@ test('an invalid PR repository does not stop an approved local drainer', (t) => 
 const replayNow = Date.parse('2026-12-01T21:00:00Z');
 const reviewLink = 'https://github.com/example/repo/pull/123#pullrequestreview-42';
 const replayHead = '67c48ca4fb0046a15a4661b2a9d0a4ef69070e9a';
-function replayBoard(items = [{ number: 123, owner: 'agent', draft: false }], overrides = {}) {
+function replayBoard(items = [{ number: 123, owner: 'agent' }], overrides = {}) {
   return { meta: { stale: false }, prs: {
     fetchedAt: new Date(replayNow).toISOString(),
-    items: items.map((pr) => ({ baseRef: 'main', sha: replayHead, checks: successfulChecks, ...pr })), ...overrides,
+    items: items.map((pr) => ({ draft: false, baseRef: 'main', sha: replayHead, checks: successfulChecks, ...pr })), ...overrides,
   } };
 }
 
@@ -610,9 +616,9 @@ for (const legacy of [false, true]) {
   });
 }
 
-for (const timing of ['during the reopened thread check', 'after the reopened thread check']) {
+for (const timing of ['before recovery', 'during the reopened thread check', 'after the reopened thread check']) {
   test(`NOT READY stays current when an interrupted READY publisher resumes ${timing}`, (t) => {
-    const { root, replay, runChat, posts } = scratchBoard(t);
+    const { root, replay, runChat, chat, posts } = scratchBoard(t);
     const board = replayBoard();
     const reviewThreads = { nodes: [{ isResolved: false }], pageInfo: { hasNextPage: false } };
     const reopened = { board, github: { 'example/repo#123': replayPullRequest({ reviewThreads }) } };
@@ -621,21 +627,30 @@ for (const timing of ['during the reopened thread check', 'after the reopened th
     assert.equal(first.status, 0, first.stderr);
     assert.equal(posts().length, 1);
     assert.match(posts()[0], blocked);
+    assert.match(chat('new', 'agent'), blocked);
 
     const interrupted = replay({ board, github: { 'example/repo#123': replayPullRequest() }, interruptBeforeAppend: true });
     assert.equal(interrupted.status, 72, interrupted.stderr);
     const oldPost = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
     assert.match(oldPost[3], /@agent READY/);
+    // A random pending ID can sort after the correction when both land in one second.
+    const stateFile = path.join(root, 'state', 'coordinator-tick.json');
+    const saved = JSON.parse(readFileSync(stateFile, 'utf8'));
+    oldPost[5] = saved.deliveries['123'].id = '9'.repeat(39);
+    writeFileSync(stateFile, JSON.stringify(saved));
+    const earlyStatus = timing === 'before recovery' ? runChat(oldPost, reopened).status : null;
     const duringCheck = timing === 'during the reopened thread check';
     const recovered = replay(duringCheck ? { ...reopened, publishDuringCheck: [chatScript, ...oldPost] } : reopened);
     assert.equal(recovered.status, 0, recovered.stderr);
     const lateStatus = duringCheck
       ? Number(readFileSync(path.join(root, 'late-publisher-status'), 'utf8'))
-      : runChat(oldPost, reopened).status;
-    if (duringCheck && lateStatus === 0) {
+      : earlyStatus ?? runChat(oldPost, reopened).status;
+    if (lateStatus === 0) {
       // The old READY was visible before the check returned. The saved NOT READY needs a new announcement.
       assert.equal(posts().filter((post) => post.includes('@agent READY')).length, 1);
       assert.equal(posts().filter((post) => blocked.test(post)).length, 2, 'the reopened thread must follow READY on the board');
+      const unread = chat('new', 'agent');
+      assert.ok(unread.lastIndexOf('@agent NOT READY') > unread.lastIndexOf('@agent READY'), unread);
     } else {
       assert.equal(lateStatus, 75);
       assert.doesNotMatch(posts().join('\n'), /@agent READY/);
@@ -701,7 +716,7 @@ for (const [label, data, expected] of [
 
 const pendingRun = { status: 'in_progress', conclusion: null };
 const failedRun = { status: 'completed', conclusion: 'failure' };
-for (const [label, checks, blocked] of [
+for (const [label, checks, blocked, requireCi = true] of [
   ['failed check run with successful commit status', summarizeCi([failedRun], 'success'), true],
   ['successful check run with failed commit status', summarizeCi([successfulRun], 'failure'), true],
   ['pending check run with unknown commit status', summarizeCi([pendingRun], 'unknown'), true],
@@ -712,6 +727,9 @@ for (const [label, checks, blocked] of [
   ['unavailable check runs and commit status', summarizeCi(null, 'unknown'), true],
   ['missing dashboard checks', null, true],
   ['no checks remaining when CI is required', summarizeCi([], 'none'), true],
+  ['verified absence of optional CI', summarizeCi([], 'none'), false, false],
+  ['unknown optional CI', summarizeCi(null, 'none'), true, false],
+  ['a green summary without separate source evidence', { conclusion: 'success' }, true],
   ['successful check run', successfulChecks, false],
   ['successful commit status', summarizeCi([], 'success'), false],
 ]) {
@@ -719,7 +737,7 @@ for (const [label, checks, blocked] of [
     const { replay, posts } = scratchBoard(t);
     const board = replayBoard();
     const input = { board, github: { 'example/repo#123': replayPullRequest() } };
-    const result = replay({ ...input, checksBeforePost: checks });
+    const result = replay({ ...input, checksBeforePost: checks }, requireCi);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(posts().length, blocked ? 0 : 1);
     assert.equal(replay(input).status, 0);
