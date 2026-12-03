@@ -388,13 +388,15 @@ function replayPullRequest({ findings = false, ...overrides } = {}) {
   return { body: { data: { repository: { pullRequest } } } };
 }
 
-for (const lookup of ['PR', 'review page', 'dependency']) {
-  test(`authentication failure on a ${lookup} lookup alerts once, fails each pass and still checks other PRs`, (t) => {
-    const { root, posts, replay } = scratchBoard(t);
-    const board = replayBoard([{ number: 123, owner: 'alpha' }, { number: 124, owner: 'zeta' }]);
-    const healthy = { 'example/repo#123': replayPullRequest(), 'example/repo#124': replayPullRequest() };
-    assert.equal(replay({ board, github: healthy }).status, 0);
-    assert.match(posts().join('\n'), /@alpha READY/);
+test('authentication errors across lookup types share one incident while other PRs stay checked', async (t) => {
+  const { root, posts, replay } = scratchBoard(t);
+  const board = replayBoard([{ number: 123, owner: 'alpha' }, { number: 124, owner: 'zeta' }]);
+  const healthy = { 'example/repo#123': replayPullRequest(), 'example/repo#124': replayPullRequest() };
+  const alerts = () => posts().filter((post) => /kind: alert/.test(post));
+  assert.equal(replay({ board, github: healthy }).status, 0);
+  assert.match(posts().join('\n'), /@alpha READY/);
+  const calls = path.join(root, 'gh-calls');
+  for (const lookup of ['PR', 'review page', 'dependency']) {
     const github = { ...healthy, 'example/repo#124': replayPullRequest({ mergeStateStatus: 'DIRTY' }) };
     if (lookup === 'review page') {
       github['example/repo#123'] = replayPullRequest({ reviews: { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'page' } } });
@@ -403,23 +405,23 @@ for (const lookup of ['PR', 'review page', 'dependency']) {
       writeFileSync(path.join(root, 'deps.json'), JSON.stringify({ 'example/repo#123': ['example/dep#1'] }));
       github['example/dep#1'] = { status: 401 };
     } else github['example/repo#123'] = { status: 401 };
-    const alerts = () => posts().filter((post) => /kind: alert/.test(post));
-    for (let i = 0; i < 2; i++) {
+    await t.test(lookup, () => {
+      const before = readFileSync(calls, 'utf8').length;
       const result = replay({ board, github });
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /authenticat.*401|401.*authenticat/i);
       assert.equal(alerts().length, 1);
       assert.match(alerts()[0], /GitHub authentication failed/i);
-    }
+      assert.match(readFileSync(calls, 'utf8').slice(before), /example\/repo#124/);
+    });
     assert.match(posts().join('\n'), /@zeta NOT READY .*DIRTY/);
     assert.ok(!posts().some((post) => post.includes('@alpha NOT READY') && post.includes('401')));
-    writeFileSync(path.join(root, 'deps.json'), '{}');
-    assert.equal(replay({ board, github: healthy }).status, 0);
-    github['example/repo#123'] = { status: 401 };
-    assert.equal(replay({ board, github }).status, 1);
-    assert.equal(alerts().length, 2, 'a new incident after recovery must alert again');
-  });
-}
+  }
+  writeFileSync(path.join(root, 'deps.json'), '{}');
+  assert.equal(replay({ board, github: healthy }).status, 0);
+  assert.equal(replay({ board, github: { ...healthy, 'example/repo#123': { status: 401 } } }).status, 1);
+  assert.equal(alerts().length, 2, 'a new incident after recovery must alert again');
+});
 
 test('an unverified PR lookup failure is visible to the scheduler and preserves the last verdict', (t) => {
   const { posts, replay } = scratchBoard(t);
@@ -443,18 +445,22 @@ test('authentication errors reported by the dashboard and direct lookup share on
   assert.match(posts()[0], /kind: alert/);
 });
 
-for (const readFault of ['coordinator-tick.json', 'prepared record', 'deps.json', 'pr-holds.json', 'dashboard']) {
-  test(`an unavailable publication input defers the append: ${readFault}`, (t) => {
-    const { replay, posts } = scratchBoard(t);
-    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
-    const failed = replay({ ...input, readFault });
-    const hardError = ['coordinator-tick.json', 'prepared record'].includes(readFault);
-    assert.equal(failed.status, hardError ? 1 : 0, failed.stderr);
-    assert.deepEqual(posts(), []);
-    assert.equal(replay(input).status, 0);
-    assert.equal(posts().length, 1);
-  });
-}
+test('a pending delivery survives each failed publication read and appends after recovery', async (t) => {
+  const { root, replay, runChat, posts } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+  assert.equal(replay({ ...input, interruptBeforeAppend: true }).status, 72);
+  const post = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+  for (const readFault of ['coordinator-tick.json', 'prepared record', 'deps.json', 'pr-holds.json', 'dashboard']) {
+    await t.test(readFault, () => {
+      const failed = runChat(post, { ...input, readFault });
+      const hardError = ['coordinator-tick.json', 'prepared record'].includes(readFault);
+      assert.equal(failed.status, hardError ? 1 : 75, failed.stderr);
+      assert.deepEqual(posts(), []);
+    });
+  }
+  assert.equal(replay(input).status, 0);
+  assert.equal(posts().length, 1);
+});
 
 for (const readFault of ['log listing', 'log receipt', 'archive listing', 'archive receipt']) {
   test(`an unavailable recovery input preserves the pending delivery: ${readFault}`, (t) => {

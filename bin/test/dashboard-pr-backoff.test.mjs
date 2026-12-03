@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -29,7 +29,8 @@ const minute = 60000;
 let now = Math.floor(Date.now() / 1000) * 1000;
 Date.now = () => now;
 let limit = process.env.TEST_RATE_LIMIT_FROM;
-const statusDir = path.join(process.env.CHAT_DIR, 'status');
+const { CHAT_ROOT } = await import(new URL('../bin/config.mjs', process.env.TEST_DASHBOARD_URL));
+const statusDir = path.join(CHAT_ROOT, 'status');
 let unreadable = null;
 const ownershipWarnings = [];
 if (limit === 'ownership-reads') {
@@ -367,6 +368,12 @@ function runScenario(t, source) {
   const chat = path.join(root, 'chat');
   const repo = path.join(root, 'repo');
   mkdirSync(path.join(chat, 'status'), { recursive: true });
+  let chatDir = chat;
+  if (source === 'ownership-reads' && process.platform === 'win32') {
+    // A hosted runner's temporary directory can have a different canonical path.
+    chatDir = path.join(root, 'chat-junction');
+    symlinkSync(chat, chatDir, 'junction');
+  }
   const nudgeBin = path.join(chat, 'bin');
   if (source === 'cached') {
     mkdirSync(nudgeBin);
@@ -380,7 +387,7 @@ function runScenario(t, source) {
     input: harness,
     encoding: 'utf8',
     env: {
-      ...process.env, CHAT_DIR: chat, ZM_REPO: repo, ZM_PR_REPO: 'test/repo',
+      ...process.env, CHAT_DIR: chatDir, ZM_REPO: repo, ZM_PR_REPO: 'test/repo',
       BOARD_CACHE_FILE: path.join(chat, 'board-cache.json'),
       TEST_DASHBOARD_URL: new URL('../../dashboard/server.mjs', import.meta.url).href,
       TEST_NUDGE_URL: pathToFileURL(path.join(nudgeBin, 'pr-nudge.mjs')).href,
