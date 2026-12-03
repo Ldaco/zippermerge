@@ -271,7 +271,13 @@ for (const [policy, mask] of [['standard', '022'], ['private', '077'], ['group w
   test(`keyed and coordinator posts inherit ordinary record permissions under ${policy} policy`, (t) => {
     const { chat } = scratchBoard(t);
     const log = path.join(chat, 'log');
-    if (policy === 'default ACL') {
+    const windowsAcl = policy === 'default ACL' && process.platform === 'win32';
+    if (windowsAcl) {
+      // Grant Local Service inherited read access only within this scratch log.
+      const acl = spawnSync('icacls.exe', [log, '/grant', '*S-1-5-19:(OI)(CI)(IO)R'], { encoding: 'utf8' });
+      assert.ifError(acl.error);
+      assert.equal(acl.status, 0, acl.stderr || acl.stdout);
+    } else if (policy === 'default ACL') {
       const entries = 'u::rwx,g::r-x,g:12345:rw-,m::rwx,o::---';
       const acl = process.platform === 'linux' ? spawnSync('python3', ['-c', `
 import ctypes as c, errno, os, sys
@@ -313,7 +319,30 @@ if acl.acl_set_file(os.fsencode(sys.argv[1]), 0x4000, c.c_void_p(value)):  # ACL
     });
     const modes = records.map((file) => statSync(file).mode & 0o777);
     assert.deepEqual(modes, modes.map(() => modes[0]), 'keyed and coordinator records must match the ordinary post');
-    if (policy === 'default ACL') {
+    if (windowsAcl) {
+      const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+        $ErrorActionPreference = 'Stop'
+        foreach ($file in $env:ZM_TEST_ACL_RECORDS.Split([char]10)) {
+          $acl = [System.IO.File]::GetAccessControl($file, [System.Security.AccessControl.AccessControlSections]::Access)
+          $inherited = $acl.GetAccessRules($false, $true, [System.Security.Principal.SecurityIdentifier])
+          $readGrant = $false
+          foreach ($rule in $inherited) {
+            if ($rule.IdentityReference.Value -eq 'S-1-5-19' -and $rule.AccessControlType -eq 'Allow' -and
+                $rule.FileSystemRights.HasFlag([System.Security.AccessControl.FileSystemRights]::ReadData)) {
+              $readGrant = $true
+              break
+            }
+          }
+          if (-not $readGrant) { throw "Local Service did not inherit read access to $file" }
+          [Console]::WriteLine($acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access))
+        }
+      `], { env: { ...process.env, ZM_TEST_ACL_RECORDS: records.join('\n') }, encoding: 'utf8' });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const acls = result.stdout.trim().split(/\r?\n/);
+      assert.equal(acls.length, records.length);
+      assert.deepEqual(acls, acls.map(() => acls[0]));
+    } else if (policy === 'default ACL') {
       const acls = records.map((file) => {
         const result = process.platform === 'linux' ? spawnSync('python3', ['-c',
           "import os, sys; print(os.getxattr(sys.argv[1], 'system.posix_acl_access').hex())", file], { encoding: 'utf8' })
