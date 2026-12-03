@@ -15,11 +15,11 @@ const literalBackslash = 'literal\\backslash.mjs';
 const ciPrs = new Set([42, 57, 58, 59, 60, 61, 62]);
 const drafts = new Set([43, 66]);
 const updatedAt = (number) => number === 42 ? '2026-01-02T00:00:00Z' : '2026-01-01T00:00:00Z';
-const priorPrs = [65, 66, 67, 70, 71, 72, 74, 75, 76, 77, 78, 79];
+const priorPrs = [57, 58, 59, 60, 65, 66, 67, 70, 71, 72, 74, 75, 76, 77, 78, 79];
 const priorHead = (number) => number === 65 ? 'previous-65' : String(number);
 const priorBase = (number) => [70, 72, 74, 75, 76, 77, 78].includes(number) ? 'release' : 'main';
 const liveBase = (number) => [71, 72, 75, 78, 79].includes(number) ? 'release' : 'main';
-const holdOwner = { 74: 'rider', 75: 'rider', 76: 'rider', 77: 'hold', 78: 'rider', 79: 'rider' };
+const priorOwners = { 57: 'stale', 58: 'legacy', 59: 'partial', 60: 'broken', 74: 'rider', 75: 'rider', 76: 'rider', 77: 'hold', 78: 'rider', 79: 'rider' };
 const holds = {
   byNumber: { 44: 'lands via #42', 45: 'lands via #123456', 76: 'lands via #123456' },
   byOwnerNonMainBase: { rider: 'lands via #42', hold: 'wait for release' },
@@ -31,7 +31,8 @@ const holds = {
 if (process.env.ZM_TEST_FAKE_GH === '1') {
   if (process.env.ZM_TEST_SCENARIO === 'prior-readiness') {
     globalThis.fetch = async () => ({ json: async () => ({ prs: { items: priorPrs.map((number) => ({
-      number, owner: holdOwner[number], sha: priorHead(number), baseRef: priorBase(number), draft: false, checks: { conclusion: 'none' },
+      number, owner: priorOwners[number], sha: priorHead(number), baseRef: priorBase(number), draft: false,
+      checks: { conclusion: ciPrs.has(number) ? 'success' : 'none' },
     })) } }) });
   }
   const execFile = childProcess.execFile;
@@ -147,7 +148,6 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
       ...prior.rows,
       { number: 44, blockers: ['hold: lands via #42'] },
       { number: 45, blockers: ['hold: lands via #123456'] },
-      ...[57, 58, 59, 60].map((number) => ({ number, headSha: String(number), base: 'main', draft: false, ready: true, ci: 'success', blockers: [] })),
       { number: 68, ready: true, ci: 'none', blockers: [] },
       { number: 73, headSha: '73', draft: false, ready: true, ci: 'none', blockers: [] },
     ] }));
