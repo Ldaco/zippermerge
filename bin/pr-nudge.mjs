@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CHAT_ROOT, PR_REPO } from './config.mjs';
-import { PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
+import { freshPrInventory, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { ciBlocker } from './pr-ci.mjs';
 import { holdFor, ownershipBlocker, ownershipState, readHoldRules } from './pr-holds.mjs';
 import { completeReviewThreads, openPrReviewPages, sameReviewRevision } from './pr-review-pages.mjs';
@@ -171,7 +171,13 @@ async function main() {
     const base = m.base || p.baseRef || '';
     const state = ownershipState(p, board.prs?.ownershipIncomplete || board.meta?.stale);
     const policy = ownershipBlocker(state) || (holdRules ? holdFor({ ...p, baseRef: base }, holdRules) : 'landing holds unknown');
+    const inventoryBlocker = board.prs.inventoryStatus !== 200 || board.prs.inventoryError
+      || !freshPrInventory(p.inventoryObservedAt) ? 'PR inventory unverified' : '';
     const k = classify(p, m, t, policy);
+    if (inventoryBlocker) {
+      k.ready = false;
+      k.blockers.unshift(inventoryBlocker);
+    }
     const ci = (p.checks && p.checks.conclusion) || 'none';
     return { number: p.number, title: String(p.title || '').slice(0, 90), owner: p.owner || null, ownershipState: state,
       base, head: p.headRef || '', headSha: p.sha || null, ms: m.ms || null, ci, unresolved: t?.unresolved ?? null,

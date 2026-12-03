@@ -54,7 +54,9 @@ globalThis.fetch = async (url) => ({
       console.log('mock publication ' + attempt + ' for ' + numbers.join(','));
       return { inventoryStatus: 200, rateLimitUntil: 0, prs, ...(prs.length === 1 && { pr: prs[0] }) };
     }
-    return { prs: { rateLimited: mode === 'backoff', ownershipIncomplete: ownership?.incomplete, inventoryError: ownership?.inventoryError, items } };
+    return { prs: { rateLimited: mode === 'backoff', ownershipIncomplete: ownership?.incomplete,
+      inventoryStatus: ownership && 'inventoryStatus' in ownership ? ownership.inventoryStatus : 200,
+      inventoryError: ownership?.inventoryError, items } };
   },
 });
 let postAttempts = 0;
@@ -178,7 +180,7 @@ function fixture(t, separateCode = false) {
   mkdirSync(path.join(chat, 'status'));
   writeFileSync(path.join(chat, 'status', 'alice.md'), '# alice\nPRs: test/repo#7, test/repo#8\n');
   mkdirSync(bin, { recursive: true });
-  for (const file of ['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'config.mjs',
+  for (const file of ['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'board-state.mjs', 'config.mjs',
     'coordinator-publication.mjs', 'publish-log-record.mjs', 'pr-readiness.mjs', 'pr-assignment.mjs']) {
     copyFileSync(new URL(`../${file}`, import.meta.url), path.join(bin, file));
   }
@@ -393,6 +395,9 @@ test('nudge cached READY withholds failed inventory and expired PR observations'
   const retained = poll({ board, inventoryError: 'HTTP 502' });
   assert.deepEqual(retained.map((r) => r.ready), [false, false]);
   for (const row of retained) assert.match(row.blockers.join(' '), /inventory.*(unavailable|unverified|stale)/i);
+  for (const inventoryStatus of [401, null]) {
+    assert.deepEqual(poll({ board, inventoryStatus }).map((r) => r.ready), [false, false]);
+  }
   const mixed = poll({ board: [{ ...board[0], inventoryObservedAt: now - 5 * 60000 }, board[1]] });
   assert.deepEqual(mixed.map((r) => r.ready), [false, true]);
   assert.match(mixed[0].blockers.join(' '), /inventory.*(unavailable|unverified|stale)/i);

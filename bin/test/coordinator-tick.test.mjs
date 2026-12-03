@@ -47,7 +47,7 @@ function scratchBoard(t) {
           if ((publisher && (fault === name || (fault === 'prepared record' && folder.startsWith('.post.'))))
             || (scheduler && method === 'readdir' && fault === name + ' listing')
             || (scheduler && folder + ' receipt' === fault && name.endsWith('.md'))) {
-            throw Object.assign(new Error('injected I/O error: ' + fault), { code: 'EIO' });
+            throw Object.assign(new Error('injected I/O error: ' + fault), { code: replay.faultCode ?? 'EIO' });
           }
           return original.call(this, file, ...args);
         };
@@ -740,6 +740,8 @@ test('the append snapshot validates every publication input after READY was eval
     ['ownership unavailable', { readFault: 'agent.md' }],
     ['landing hold', { files: { 'state/pr-holds.json': '{"byNumber":{"123":"freeze"}}' } }],
     ['hold read unavailable', { readFault: 'pr-holds.json' }],
+    ['hold entry still exists after ENOENT', { readFault: 'pr-holds.json', faultCode: 'ENOENT',
+      files: { 'state/pr-holds.json': '{"byNumber":{"123":"freeze"}}' } }],
     ['PR identity', { row: { number: 124 } }],
     ['head SHA', { row: { sha: 'b'.repeat(40) } }],
     ['base branch', { row: { baseRef: 'release' } }],

@@ -31,7 +31,7 @@ const holds = {
 // simulated failed trial run against the real scratch repo.
 if (process.env.ZM_TEST_FAKE_GH === '1') {
   if (process.env.ZM_TEST_SCENARIO === 'prior-readiness') {
-    globalThis.fetch = async () => ({ json: async () => ({ prs: { items: priorPrs.map((number) => ({
+    globalThis.fetch = async () => ({ json: async () => ({ prs: { inventoryStatus: 200, items: priorPrs.map((number) => ({
       number, owner: priorOwners[number], sha: priorHead(number), updatedAt: priorRevision(number), baseRef: priorBase(number), draft: false,
       inventoryObservedAt: Date.now(),
       checks: { conclusion: ciPrs.has(number) ? 'success' : 'none' },
@@ -118,7 +118,7 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
     const stopped = childProcess.spawnSync('git', ['-C', rebasing, 'rebase', 'wren'], { encoding: 'utf8' });
     assert.equal(stopped.status, 1, stopped.stderr);
     await writeFile(path.join(chat, 'locks', 'main-freeze.md'), 'owner: alice\nwhy: landing #42 and #123456\n');
-    await Promise.all(['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'config.mjs'].map((file) =>
+    await Promise.all(['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'board-state.mjs', 'config.mjs'].map((file) =>
       copyFile(new URL(`../${file}`, import.meta.url), path.join(nudge, 'bin', file))));
 
     const port = await freePort();

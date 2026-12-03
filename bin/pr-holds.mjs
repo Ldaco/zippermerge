@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { isMissingStateFile } from './board-state.mjs';
 
 export function ownershipState(pr, incomplete = false) {
   if (incomplete || !pr) return 'incomplete';
@@ -13,18 +14,20 @@ export function ownershipBlocker(state) {
   return state === 'ambiguous' || state === 'incomplete' ? `PR ownership is ${state}` : '';
 }
 
+export function parseHoldRules(text) {
+  const rules = JSON.parse(text.replace(/^\uFEFF/, ''));
+  const isMap = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (!isMap(rules) || ('byNumber' in rules && !isMap(rules.byNumber))
+    || ('byOwnerNonMainBase' in rules && !isMap(rules.byOwnerNonMainBase))
+    || ('notHeld' in rules && !Array.isArray(rules.notHeld))) throw new Error('invalid landing hold rules');
+  return rules;
+}
+
 export async function readHoldRules(file) {
   try {
-    const rules = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
-    const isMap = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-    if (!isMap(rules) || ('byNumber' in rules && !isMap(rules.byNumber))
-      || ('byOwnerNonMainBase' in rules && !isMap(rules.byOwnerNonMainBase))
-      || ('notHeld' in rules && !Array.isArray(rules.notHeld))) {
-      throw new Error('invalid landing hold rules');
-    }
-    return rules;
+    return parseHoldRules(await readFile(file, 'utf8'));
   } catch (error) {
-    if (error.code === 'ENOENT') return {};
+    if (isMissingStateFile(file, error)) return {};
     throw new Error(`cannot read pr-holds.json: ${error.message}`);
   }
 }

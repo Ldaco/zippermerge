@@ -90,7 +90,7 @@ test('#109 Workspace groups check words, linked title and secondary metadata per
 test('#126 check-run failure blocks readiness and has a distinct Graph label', async () => {
   const pr = { number: 1, sha: 'fixture' };
   await script(server, ['enrichCi'], 'enrichCi(pr)', {
-    pr, prState: {}, isCurrentCiPr: candidate => candidate === pr, PR_CI_BUDGET_MS: 120000,
+    pr, prState: {}, inventoryVersion: 0, isCurrentCiPr: candidate => candidate === pr, PR_CI_BUDGET_MS: 120000,
     fetchCheckRuns: async () => { throw Error('HTTP 503'); }, fetchCommitStatus: async () => 'none', summarizeCi,
   });
   const { checks } = pr;

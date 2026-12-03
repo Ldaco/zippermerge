@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CHAT_ROOT, HUMAN, PR_REPO } from './config.mjs';
+import { isMissingStateFile } from './board-state.mjs';
 import { githubAuthenticationFailure, parsePrRateLimitDeadline, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { ownershipState, readLandingHold } from './pr-holds.mjs';
 import { checkPrReadiness, dependencySnapshot, freshReviewProof, loadPrDependencies, PR_REPO_PATTERN, readPrFindings, reviewClearanceLookup } from './pr-readiness.mjs';
@@ -24,7 +25,7 @@ async function loadState() {
   try {
     return JSON.parse(await readFile(stateFile, 'utf8'));
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+    if (!isMissingStateFile(stateFile, error)) throw error;
     return { rateLimitUntil: 0, notices: {} };
   }
 }
@@ -212,7 +213,7 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
     console.error(`coordinator: GitHub authentication failed (${reason})`);
     await notify('auth', 'alert', 'GitHub authentication failed. Check the coordinator account credentials and rerun the tick.');
   };
-  const inventoryAuth = githubAuthenticationFailure(0, inventoryError);
+  const inventoryAuth = githubAuthenticationFailure(prs?.inventoryStatus, inventoryError);
   if (inventoryAuth) {
     await authAlert(inventoryAuth);
     return 1;
@@ -276,33 +277,43 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
       state.reviewClearances = [...new Set([...(state.reviewClearances ?? []), ...reviewClearances])];
       await checkpoint();
     }
-    const snapshot = { repo: PR_REPO, number, owner, head, ready, baseRef, ci, hold, authFailure,
+    const snapshot = { repo: PR_REPO, number, owner, head, ready, baseRef, ci, hold, authFailure, rateLimitUntil: state.rateLimitUntil,
       dependencies: dependencySnapshot(dependencies, PR_REPO, number) };
     const backingOff = state.rateLimitUntil > Date.now();
     await reportCheckError(number, checked);
+    let latestFindings = checked;
     const confirmReview = async () => {
       if (!reviewProof) return false;
+      // A diagnostic or a non-review blocker can use the recent observed
+      // revision. During backoff no further GitHub read is possible.
+      if (!ready && (!checked.reviewBlocked || backingOff || dashboardUnavailable)
+        && freshReviewProof(reviewProof, backingOff || dashboardUnavailable ? 10000 : 5000)) {
+        snapshot.reviewProof = reviewProof;
+        return true;
+      }
+      if (backingOff || dashboardUnavailable) return false;
       // No publication lock is held while querying GitHub. All pages share
       // this deadline and the normal rate-limit and authentication handling.
-      const checkedAt = Date.now();
       const signal = AbortSignal.timeout(5000);
       const fresh = await checkPrReadiness(PR_REPO, number, {
         ...reviewOptions, request: (command) => request(command, { signal }), dependencies: { byPr: new Map() },
       });
       await reportCheckError(number, fresh);
-      if (signal.aborted || !fresh.ready || fresh.head !== head || fresh.baseRef !== baseRef || fresh.ci !== ci
-        || fresh.reviewProof?.updatedAt !== reviewProof.updatedAt || fresh.reviewProof?.digest !== reviewProof.digest) return false;
-      snapshot.reviewProof = { ...reviewProof, checkedAt };
+      // Share the latest verified review history with linked findings. A
+      // dismissal seen here must also suppress the pending link for that ID.
+      if (fresh.findings !== null || !(state.rateLimitUntil > Date.now())) latestFindings = fresh;
+      if (signal.aborted || fresh.head !== head || fresh.baseRef !== baseRef || fresh.ci !== ci
+        || fresh.reviewProof?.digest !== reviewProof.digest || (ready && (!fresh.ready || fresh.reviewProof.updatedAt !== reviewProof.updatedAt))) return false;
+      snapshot.reviewProof = fresh.reviewProof;
       return true;
     };
     // Publish each completed result before starting another PR. A rate limit
     // during later readiness checks still allows verified findings to be sent.
     if (head && !authFailure && ((!backingOff && !dashboardUnavailable) || findings !== null)) {
       const text = ready ? line : `${line.slice(0, 700)} head=${head}`;
-      await notify(number, 'note', `@${owner} ${text} https://github.com/${PR_REPO}/pull/${number}`, snapshot, ready ? confirmReview : null);
+      await notify(number, 'note', `@${owner} ${text} https://github.com/${PR_REPO}/pull/${number}`, snapshot, confirmReview);
     }
     if (findings !== null) verifiedReviews.add(number);
-    let latestFindings = checked;
     for (const { id, login, url, advisory } of findings ?? []) {
       const key = `${number}:${id}`;
       activeNotices.add(key);

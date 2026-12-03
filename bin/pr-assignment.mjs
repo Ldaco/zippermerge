@@ -1,5 +1,8 @@
 import { readFile, readdir } from 'node:fs/promises';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { isMissingStateFile } from './board-state.mjs';
+import { parseHoldRules } from './pr-holds.mjs';
 
 export async function readMdNames(dir) {
   const names = await readdir(dir, { withFileTypes: true });
@@ -90,6 +93,34 @@ export function prAssignment(owners, number, incomplete) {
   if (incomplete) state = 'incomplete';
   else if (!owner && owners.has(number)) state = 'ambiguous';
   return { owner, ownershipState: state };
+}
+
+// Status writers may edit or replace their files without taking the publication
+// gate. Check both the directory membership and each file version across the
+// complete local read, including the optional hold file.
+export function readPublicationPolicy(chatRoot, repo) {
+  const directory = path.join(chatRoot, 'status');
+  const holds = path.join(chatRoot, 'state', 'pr-holds.json');
+  function version(file) {
+    const st = statSync(file, { bigint: true, throwIfNoEntry: false });
+    return st ? [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join('/') : null;
+  }
+  const versions = new Map([[directory, version(directory)], [holds, version(holds)]]);
+  const claims = new Map();
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+    const file = path.join(directory, entry.name);
+    versions.set(file, version(file));
+    const field = parseStatus(readFileSync(file, 'utf8').replace(/\r\n/g, '\n')).fields.PRs;
+    if (field) claims.set(entry.name.slice(0, -3), field);
+  }
+  let rules = {};
+  try { rules = parseHoldRules(readFileSync(holds, 'utf8')); }
+  catch (error) { if (!isMissingStateFile(holds, error)) rules = null; }
+  for (const [file, initial] of versions) {
+    if (version(file) !== initial) throw new Error('publication policy changed while reading it');
+  }
+  return { owners: explicitPrOwners(claims, repo), rules };
 }
 
 // A standalone CLI can have a configured repository before any sessions exist.

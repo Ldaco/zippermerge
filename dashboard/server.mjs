@@ -9,10 +9,10 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { CHAT_ROOT, HUMAN, MIG_DIR, PR_REPO, REPO, canonicalPath } from '../bin/config.mjs';
-import { openPullRequestPages, PR_RATE_LIMIT_BACKOFF_MS, PR_RATE_LIMIT_HEADER, requestPrApi } from '../bin/github-pr-pages.mjs';
+import { freshPrInventory, openPullRequestPages, PR_INVENTORY_MAX_AGE_MS, PR_RATE_LIMIT_BACKOFF_MS, PR_RATE_LIMIT_HEADER, readCoordinatorRateLimit, requestPrApi } from '../bin/github-pr-pages.mjs';
 import { ciBlocker, summarizeCi } from '../bin/pr-ci.mjs';
 import { currentNudgeReview } from '../bin/pr-review-pages.mjs';
-import { explicitPrOwners, parseStatus, prAssignment, readMdNames } from '../bin/pr-assignment.mjs';
+import { explicitPrOwners, parseStatus, prAssignment, readMdNames, readPublicationPolicy } from '../bin/pr-assignment.mjs';
 import { holdFor, ownershipBlocker, ownershipState, readHoldRules } from '../bin/pr-holds.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = CHAT_ROOT;
@@ -737,19 +737,31 @@ async function refreshWorktrees(prevData) {
 
 // ---- open PRs (GraphQL inventory, REST CI, background refresh with backoff) ----
 const PR_INVENTORY_INTERVAL_MS = 4 * MIN;
-const PR_INVENTORY_MAX_AGE_MS = 5 * MIN;
 const PR_CI_BUDGET_MS = 2 * MIN;
-const prState = { fetchedAt: null, at: 0, inventoryError: null, ciError: null, inventory: new Map(), staging: null };
+const prState = { fetchedAt: null, at: 0, inventoryStatus: 0, inventoryError: null, ciError: null, inventory: new Map(), staging: null };
 const queuedCi = new Set();
+const awaitingCi = summarizeCi(null, 'unknown');
+let inventoryVersion = 0;
 const runningCi = new Set();
 let githubRateLimitUntil = 0;
+const coordinatorStateFile = path.join(ROOT, 'state', 'coordinator-tick.json');
+
+function githubBackoffDeadline() {
+  const deadline = Math.max(githubRateLimitUntil, readCoordinatorRateLimit(coordinatorStateFile));
+  return deadline > Date.now() ? deadline : 0;
+}
 
 function githubPollingPaused() {
-  return Date.now() < githubRateLimitUntil;
+  try { return githubBackoffDeadline() > 0; }
+  catch { return true; }
 }
 
 async function requestDashboardPrApi(args, opts) {
-  if (githubPollingPaused()) return { ok: false, out: '', err: 'GitHub rate-limit backoff active' };
+  try {
+    if (githubBackoffDeadline()) return { ok: false, out: '', err: 'GitHub rate-limit backoff active' };
+  } catch (error) {
+    return { ok: false, out: '', err: `cannot read coordinator rate-limit state: ${error.message}` };
+  }
   const result = await requestPrApi(args, opts);
   githubRateLimitUntil = Math.max(githubRateLimitUntil, result.rateLimitUntil);
   return result;
@@ -766,6 +778,11 @@ async function ghApi(endpoint, deadline, pr) {
 
 function currentInventoryEntry(number) {
   return prState.staging?.get(number) ?? (prState.inventoryError ? null : prState.inventory.get(number));
+}
+
+function usableInventoryEntry(number, now) {
+  const entry = currentInventoryEntry(number);
+  return !prState.inventoryError && entry?.row.sha && freshPrInventory(entry.observedAt, now) ? entry : null;
 }
 
 function isCurrentCiPr(pr) {
@@ -793,14 +810,16 @@ async function stageOpenPrs() {
       };
       const previous = currentInventoryEntry(row.number)?.ci;
       const ci = row.sha && previous?.sha === row.sha ? previous
-        : { number: row.number, sha: row.sha, checks: summarizeCi(null), awaitingCheckRuns: true };
+        : { number: row.number, sha: row.sha, checks: awaitingCi, awaitingCheckRuns: true };
       if (previous && previous !== ci) queuedCi.delete(previous);
       prState.staging.set(row.number, { row, ci, observedAt });
       if (ci.sha && !runningCi.has(ci)) {
+        ci.checks = awaitingCi;
         ci.awaitingCheckRuns = true;
         jobs.push(ci);
       }
     }
+    inventoryVersion++;
     for (const ci of jobs.reverse()) queuedCi.add(ci);
     drainCiQueue();
   }
@@ -839,6 +858,12 @@ async function fetchCommitStatus(pr, deadline) {
 
 async function enrichCi(pr) {
   const deadline = Date.now() + PR_CI_BUDGET_MS;
+  const publishChecks = (checks) => {
+    if (!isCurrentCiPr(pr)) return;
+    pr.checks = checks;
+    pr.awaitingCheckRuns = false;
+    inventoryVersion++;
+  };
   const recordCiError = (error) => {
     if (isCurrentCiPr(pr)) prState.ciError ??= String(error?.message || error);
     return null;
@@ -846,13 +871,11 @@ async function enrichCi(pr) {
   let partialRuns = null;
   const runs = await fetchCheckRuns(pr, deadline, (page) => {
     partialRuns = page;
-    pr.checks = summarizeCi(page, 'unknown', false);
-    pr.awaitingCheckRuns = false;
+    publishChecks(summarizeCi(page, 'unknown', false));
   }).catch(recordCiError);
-  pr.checks = summarizeCi(runs ?? partialRuns, 'unknown', runs !== null);
-  pr.awaitingCheckRuns = false;
+  publishChecks(summarizeCi(runs ?? partialRuns, 'unknown', runs !== null));
   const status = await fetchCommitStatus(pr, deadline).catch(recordCiError);
-  pr.checks = summarizeCi(runs ?? partialRuns, status ?? 'unknown', runs !== null);
+  publishChecks(summarizeCi(runs ?? partialRuns, status ?? 'unknown', runs !== null));
 }
 
 function drainCiQueue() {
@@ -878,11 +901,14 @@ async function refreshPrs() {
     prState.inventory = prState.staging;
     prState.at = Date.now();
     prState.fetchedAt = new Date(prState.at).toISOString();
+    prState.inventoryStatus = 200;
     prState.inventoryError = null;
   } catch (error) {
+    prState.inventoryStatus = error.status >= 400 ? error.status : 0;
     prState.inventoryError = String(error?.message || error);
   } finally {
     prState.staging = null;
+    inventoryVersion++;
     for (const pr of queuedCi) if (!isCurrentCiPr(pr)) queuedCi.delete(pr);
     schedulePrs(prState.inventoryError ? PR_RATE_LIMIT_BACKOFF_MS : Math.max(0, started + PR_INVENTORY_INTERVAL_MS - Date.now()));
   }
@@ -890,7 +916,10 @@ async function refreshPrs() {
 
 function schedulePrs(delay) {
   const t = setTimeout(() => {
-    const remaining = githubRateLimitUntil - Date.now();
+    let deadline;
+    try { deadline = githubBackoffDeadline(); }
+    catch { schedulePrs(PR_INVENTORY_INTERVAL_MS); return; }
+    const remaining = deadline - Date.now();
     if (remaining > 0) schedulePrs(remaining);
     else refreshPrs().catch(() => {});
   }, Math.min(delay, 2 ** 31 - 1));
@@ -911,17 +940,21 @@ function prClaimFields(sessions, previous = new Map()) {
 async function publicationPrs(numbers) {
   const sessions = await buildSessions();
   if (!sessions || sessions.some((session) => session.error)) return numbers.map(() => null);
-  const owners = explicitPrOwners(prClaimFields(sessions), PR_REPO);
-  // A hold may be written while a status file is being read.
-  const rules = await readHoldRules(MQ_HOLDS_FILE).catch(() => null);
+  // Status and hold files are edited independently. After both asynchronous
+  // reads finish, verify their current versions together before using either.
+  const holdsReadable = await readHoldRules(MQ_HOLDS_FILE).then(() => true, () => false);
+  let policy;
+  try { policy = readPublicationPolicy(ROOT, PR_REPO); }
+  catch { return numbers.map(() => null); }
+  const { owners } = policy;
+  const rules = holdsReadable ? policy.rules : null;
   const now = Date.now();
   return numbers.map((number) => {
-    const entry = currentInventoryEntry(Number(number));
-    if (!entry?.row.sha || now - entry.observedAt >= PR_INVENTORY_MAX_AGE_MS) return null;
+    const entry = usableInventoryEntry(Number(number), now);
+    if (!entry) return null;
     const pr = inventoryRow(entry);
     const assignment = prAssignment(owners, pr.number, false);
-    const checks = pr.awaitingCheckRuns ? summarizeCi(null, 'unknown') : pr.checks;
-    return { ...pr, ...assignment, checks, hold: rules && holdFor({ ...pr, ...assignment }, rules) };
+    return { ...pr, ...assignment, inventoryObservedAt: entry.observedAt, hold: rules && holdFor({ ...pr, ...assignment }, rules) };
   });
 }
 
@@ -931,12 +964,16 @@ function buildPrs(owners, ownershipIncomplete, nowMs) {
     fetchedAt: prState.fetchedAt,
     ageSec: prState.fetchedAt ? Math.max(0, Math.round((nowMs - prState.at) / 1000)) : null,
     error: prState.inventoryError ?? prState.ciError,
+    inventoryStatus: prState.inventoryStatus,
     inventoryError: prState.inventoryError,
     ciError: prState.ciError,
     rateLimited: githubPollingPaused(),
-    items: Array.from(prState.inventory.values(), (entry) => ({
-      ...inventoryRow(entry), ...prAssignment(owners, entry.row.number, ownershipIncomplete),
-    })).reverse(), // The dashboard lists newest first.
+    items: Array.from(prState.inventory.values(), (retained) => {
+      const number = retained.row.number;
+      const verified = usableInventoryEntry(number, nowMs);
+      return { ...inventoryRow(verified ?? retained), ...prAssignment(owners, number, ownershipIncomplete),
+        inventoryObservedAt: verified?.observedAt ?? null };
+    }).reverse(), // The dashboard lists newest first.
   };
 }
 
@@ -954,12 +991,16 @@ function rankSessions(slugs, lineFor, prs) {
     const p = mine[0] || null;
     return {
       slug, line: lineFor(slug), pr: p ? p.number : null,
-      prState: p ? (p.draft ? 'draft' : 'ready') : 'none', ci: p ? p.checks.conclusion : 'none',
+      prState: p ? (!p.inventoryObservedAt ? 'unverified' : p.draft ? 'draft' : 'ready') : 'none',
+      ci: p ? (p.inventoryObservedAt ? p.checks.conclusion : 'unknown') : 'none',
     };
   }).sort((a, b) => landingRank(a) - landingRank(b));
 }
 
 function landingSuggestion(sessions, file) {
+  if (sessions.some((s) => s.prState === 'unverified')) {
+    return { first: null, suggestion: 'PR inventory unverified. Wait for a current scan before choosing a landing order.' };
+  }
   const top = sessions[0]; const next = sessions[1];
   const first = top && next && top.prState === 'ready' && top.ci === 'success' && landingRank(top) < landingRank(next) ? top.slug : null;
   let suggestion;
@@ -1613,7 +1654,7 @@ async function buildMergeQueue(owners, prs, locks) {
   const riders = new Map();
   const ridingNums = new Set();
   for (const p of prItems) {
-    if (ownershipBlocker(p.ownershipState)) continue;
+    if (ownershipBlocker(p.ownershipState) || !freshPrInventory(p.inventoryObservedAt)) continue;
     const hold = holds.get(p.number);
     const via = hold && /via #(\d+)/.exec(hold);
     if (via && Number(via[1]) !== p.number) {
@@ -1637,18 +1678,24 @@ async function buildMergeQueue(owners, prs, locks) {
     const draft = Boolean(p.draft);
     const hold = holds.get(p.number);
     const cachedHold = r?.blockers?.find((b) => /^hold: /.test(b)) || '';
-    const uncertain = ownershipBlocker(p.ownershipState) || (holdRules ? '' : 'landing holds unknown');
+    const uncertain = ownershipBlocker(p.ownershipState) || (!freshPrInventory(p.inventoryObservedAt) ? 'PR inventory unverified' : '')
+      || (holdRules ? '' : 'landing holds unknown');
+    const reviewCurrent = r && currentNudgeReview(r, p.updatedAt);
     const current = Boolean(p.sha && p.baseRef) && r?.headSha === p.sha
       && !uncertain && r.base === p.baseRef && r.draft === draft && cachedHold === hold
-      && (!r.ready || currentNudgeReview(r, p.updatedAt))
+      && (!r.ready || reviewCurrent)
       && ownershipState(r) === p.ownershipState && (r.owner ?? null) === p.owner;
-    const blockers = current ? [...(r.blockers || [])] : hold ? [hold] : [];
+    const cachedBlockers = current ? r.blockers || [] : [];
+    // Drop assertions about an earlier review while keeping independent diagnostics.
+    const blockers = current ? cachedBlockers.filter((b) => reviewCurrent
+      || (b !== 'changes requested' && !/^\d+ unanswered review threads?$/.test(b))) : hold ? [hold] : [];
+    const needsReadiness = !current || blockers.length < cachedBlockers.length;
     if (uncertain) blockers.unshift(uncertain);
     const freshCi = ciBlocker(p.checks);
     const ci = p.checks?.conclusion ?? (current ? r.ci : null);
     if (draft && !blockers.includes('draft')) blockers.push('draft');
     if (freshCi && !blockers.includes(freshCi.text)) blockers.push(freshCi.text);
-    if (!current) blockers.push('readiness not computed yet');
+    if (needsReadiness) blockers.push('readiness not computed yet');
     const stackedP = byHead.get(p.baseRef);
     const stackedOn = stackedP && stackedP.number !== p.number ? stackedP.number : null;
     let status;
@@ -1736,7 +1783,7 @@ async function board() {
   displayedPrClaims = prClaimFields(scanned, displayedPrClaims);
   const owners = explicitPrOwners(displayedPrClaims, PR_REPO);
   const ownershipIncomplete = !scanned || sessions.some((session) => session.error);
-  out.prs = buildPrs(owners, ownershipIncomplete, nowMs);
+  out.prs = buildPrs(owners, ownershipIncomplete, Date.now());
   const cfRes = cfCache.peek();
   out.conflicts = cfRes.data
     ? { ...cfRes.data, ageSec: Math.max(0, Math.round((nowMs - cfRes.at) / 1000)) }
@@ -1851,12 +1898,60 @@ let lastPersistAt = 0;
 // Shells, standalone views and CLI clients can request the board concurrently.
 // Share their build and serialized response for 3 s.
 const BOARD_SHARE_MS = 3000;
-let boardShared = { at: 0, value: null, json: '', inflight: null };
+let boardShared = { until: 0, version: -1, value: null, json: '', inflight: null };
+
+function withholdUnverifiedReadiness(board, isVerified) {
+  const verified = new Set();
+  for (const pr of board.prs?.items ?? []) {
+    if (isVerified(pr)) verified.add(pr.number);
+    else pr.inventoryObservedAt = null;
+  }
+  const queue = board.mergeQueue;
+  for (const row of queue?.queue ?? []) {
+    if (verified.has(row.number)) continue;
+    row.status = 'needs-work';
+    row.blockers = [...new Set(['PR inventory unverified', ...(row.blockers ?? [])])];
+  }
+  if (queue?.counts) {
+    queue.counts.ready = (queue.queue ?? []).filter((row) => row.status === 'ready').length;
+    queue.counts.landing = (queue.queue ?? []).filter((row) => row.status === 'landing').length;
+  }
+  for (const overlap of board.landingOrder ?? []) {
+    const sessions = overlap.sessions ?? [];
+    const uncertain = sessions.filter((s) => s.pr && !verified.has(s.pr));
+    if (uncertain.length) {
+      for (const session of uncertain) Object.assign(session, { prState: 'unverified', ci: 'unknown' });
+      Object.assign(overlap, landingSuggestion(sessions, overlap.file));
+    }
+  }
+}
+
 function sharedBoard() {
-  if (boardShared.value && Date.now() - boardShared.at < BOARD_SHARE_MS) return Promise.resolve(boardShared);
+  if (boardShared.value && Date.now() < boardShared.until && inventoryVersion === boardShared.version) return Promise.resolve(boardShared);
   if (boardShared.inflight) return boardShared.inflight;
+  const version = inventoryVersion;
   const inflight = board().then((b) => {
-    boardShared = { at: Date.now(), value: b, json: JSON.stringify(b), inflight: null };
+    const now = Date.now();
+    let until = now + BOARD_SHARE_MS;
+    for (const pr of b.prs.items) {
+      if (pr.inventoryObservedAt !== null) until = Math.min(until, pr.inventoryObservedAt + PR_INVENTORY_MAX_AGE_MS);
+    }
+    if (version !== inventoryVersion || now >= until) {
+      // A moving cursor must not starve ordinary GETs. Recheck the rows in
+      // memory and leave the next GET to build the newer inventory.
+      withholdUnverifiedReadiness(b, (pr) => {
+        const entry = usableInventoryEntry(pr.number, now);
+        return entry && entry.observedAt === pr.inventoryObservedAt && entry.row.sha === pr.sha
+          && entry.row.updatedAt === pr.updatedAt && entry.row.draft === pr.draft && entry.row.baseRef === pr.baseRef
+          && entry.ci.checks === pr.checks && entry.ci.awaitingCheckRuns === pr.awaitingCheckRuns;
+      });
+      if (prState.inventoryError) {
+        b.prs.inventoryError = b.prs.error = prState.inventoryError;
+        b.prs.inventoryStatus = prState.inventoryStatus;
+      }
+      until = now;
+    }
+    boardShared = { until, version, value: b, json: JSON.stringify(b), inflight: null };
     return boardShared;
   }, (e) => { boardShared.inflight = null; throw e; });
   boardShared.inflight = inflight;
@@ -1876,7 +1971,7 @@ function sharedTimelineHistory() {
 }
 
 function sendBoard(res, board, cachedJson) {
-  const deadline = githubPollingPaused() ? githubRateLimitUntil : 0;
+  const deadline = githubBackoffDeadline();
   const rateLimited = Boolean(deadline);
   const body = board.prs?.rateLimited === rateLimited
     ? cachedJson ?? JSON.stringify(board)
@@ -1911,6 +2006,7 @@ async function loadBoardCache() {
     const at = Date.parse(j && j.cachedAt);
     if (j && j.board && typeof j.board === 'object' && Number.isFinite(at) && Date.now() - at < BOARD_CACHE_MAX_AGE_MS) {
       if (Array.isArray(j.board.log)) j.board.log = j.board.log.slice(0, BOARD_LOG_LIMIT);
+      withholdUnverifiedReadiness(j.board, () => false);
       staleBoard = { board: j.board, cachedAt: new Date(at).toISOString() };
     }
   } catch { /* no or bad cache: current behaviour */ }
@@ -1927,7 +2023,7 @@ const server = http.createServer(async (req, res) => {
     const { pathname } = url;
     if (req.method === 'POST' && pathname === '/api/post') return await handlePost(req, res);
     if (req.method === 'HEAD' && pathname === '/api/board') {
-      const deadline = githubPollingPaused() ? githubRateLimitUntil : 0;
+      const deadline = githubBackoffDeadline();
       return send(res, 200, 'application/json; charset=utf-8', '', { [PR_RATE_LIMIT_HEADER]: String(deadline) });
     }
     if (req.method !== 'GET') return send(res, 404, 'application/json', JSON.stringify({ error: 'not found' }));
@@ -1939,7 +2035,9 @@ const server = http.createServer(async (req, res) => {
       if (url.searchParams.has('publication')) {
         const numbers = url.searchParams.get('publication').split(',');
         const prs = await publicationPrs(numbers);
-        return jsonReply(res, 200, numbers.length === 1 ? { pr: prs[0], prs } : { prs });
+        // A successful inventory page can already supply live rows during a longer cursor walk.
+        const inventoryStatus = prState.staging?.size ? 200 : prState.inventoryStatus;
+        return jsonReply(res, 200, { prs, ...(numbers.length === 1 && { pr: prs[0] }), inventoryStatus, rateLimitUntil: githubBackoffDeadline() });
       }
       // Cold start: answer from the persisted snapshot until the first fresh build completes.
       if (!freshBuilt && staleBoard) {

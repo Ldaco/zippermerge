@@ -258,7 +258,9 @@ async function readReviewEvidence(repo, number, request, hasReviewClearance, col
   // or thread request fails. READY additionally covers every thread page.
   const findingsProof = digest && reviews.findings.length ? { updatedAt, digest: digest.copy().digest('hex'), checkedAt } : null;
   return { pr, head, reviews, findingsProof, threadPages: pages('reviewThreads', THREADS_QUERY),
-    reviewProof: () => digest ? { updatedAt, digest: digest.digest('hex') } : null };
+    // Include the GitHub verdict or check error in the digest. The publisher
+    // can then compare two scans independently of local holds and dependencies.
+    reviewProof: (result) => digest ? { updatedAt, checkedAt, digest: digest.update(JSON.stringify(result)).digest('hex') } : null };
 }
 
 export async function readPrFindings(repo, number, { request, hasReviewClearance }) {
@@ -303,7 +305,8 @@ async function checkReadiness({ pr, head, reviews, threadPages }, requireCi) {
   if (pr.mergeStateStatus !== 'CLEAN') reasons.push(`merge state ${pr.mergeStateStatus ?? 'unknown'}`);
   if (requireCi && rollup === null) reasons.push('CI has not reported any checks (--require-ci)');
   if (rollup !== null && ci !== 'SUCCESS') reasons.push(`CI ${ci}`);
-  return { ci, realReviews, reasons };
+  const reviewBlocked = Boolean(blockingReviewers.size || !realReviews || changesRequestedBy.length || pr.reviewDecision === 'CHANGES_REQUESTED' || unresolved);
+  return { ci, realReviews, reasons, reviewBlocked };
 }
 
 // A null findings value means the review history could not be verified. An
@@ -313,6 +316,9 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
   const blockers = dependencies.error ? [dependencies.error] : [];
   let findings = null;
   let findingsProof = null;
+  let evidence;
+  let reviewProof = null;
+  let reviewBlocked = false;
   let reviewClearances = [];
   let head = null;
   let baseRef = null;
@@ -321,13 +327,15 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
   let authFailure = null;
   let permissionDenied = false;
   try {
-    const evidence = await readReviewEvidence(repo, number, request, hasReviewClearance, collectReviewProof);
+    evidence = await readReviewEvidence(repo, number, request, hasReviewClearance, collectReviewProof);
     head = evidence.head;
     baseRef = evidence.pr.baseRefName;
     findings = evidence.reviews.findings;
     findingsProof = evidence.findingsProof;
     reviewClearances = evidence.reviews.reviewClearances;
-    const { ci: rollup, realReviews, reasons } = await checkReadiness(evidence, requireCi);
+    const { ci: rollup, realReviews, reasons, reviewBlocked: blocked } = await checkReadiness(evidence, requireCi);
+    reviewBlocked = blocked;
+    reviewProof = evidence.reviewProof(reasons);
     ci = rollup;
     blockers.push(...reasons);
     for (const dependency of dependencies.byPr.get(ref.toLowerCase()) ?? []) {
@@ -348,7 +356,7 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
     if (hold) blockers.push(errorReason(hold));
     if (!blockers.length) {
       return {
-        ready: true, head, baseRef, ci, hold, reviewProof: evidence.reviewProof(),
+        ready: true, head, baseRef, ci, hold, reviewProof,
         line: `READY ${ref} head=${evidence.head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`, findings, findingsProof, reviewClearances,
       };
     }
@@ -360,9 +368,13 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
       findingsProof = null;
       reviewClearances = [];
     }
+    // A failure after a verified first page can report the observed check
+    // error. It supplies no conclusions about the missing pages.
+    if (!reviewProof && evidence) reviewProof = evidence.reviewProof({ error: errorReason(error) });
     blockers.push(errorReason(error));
   }
-  return { ready: false, head, baseRef, ci, hold, authFailure, permissionDenied, line: `NOT READY ${ref} - ${blockers.join('; ')}`, findings, findingsProof, reviewClearances };
+  return { ready: false, head, baseRef, ci, hold, authFailure, permissionDenied, reviewProof, reviewBlocked,
+    line: `NOT READY ${ref} - ${blockers.join('; ')}`, findings, findingsProof, reviewClearances };
 }
 
 async function cliLandingHold(chatRoot, repo, number, baseRef) {
