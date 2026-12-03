@@ -69,6 +69,7 @@ function scratchBoard(t) {
         const items = prs.items.map((pr) => ({
           ...pr,
           ...(publication && posting && 'ownerBeforePost' in replay && { owner: replay.ownerBeforePost }),
+          ...(publication && posting && 'ownershipBeforePost' in replay && { ownershipState: replay.ownershipBeforePost }),
           ...(publication && posting && 'headBeforePost' in replay && { sha: replay.headBeforePost }),
           ...(publication && posting && 'baseBeforePost' in replay && { baseRef: replay.baseBeforePost }),
           ...(publication && posting && 'checksBeforePost' in replay && { checks: replay.checksBeforePost ?? undefined }),
@@ -432,6 +433,67 @@ test('an unverified PR lookup failure is visible to the scheduler and preserves 
   assert.match(failed.stderr, /example\/repo#123.*503/);
   assert.equal(replay(input).status, 0);
   assert.equal(posts().filter((line) => line.includes('@agent READY')).length, 1);
+});
+
+for (const [label, response, rateLimited] of [
+  ['denied access', { status: 403, headers: 'X-RateLimit-Remaining: 4999\r\n', body: { message: 'Resource not accessible by integration' } }, false],
+  ['bare forbidden', { status: 403 }, false],
+  ['GraphQL permission error', { body: { errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] } }, false],
+  ['primary quota exhausted', { status: 403, headers: 'X-RateLimit-Remaining: 0\r\n' }, true],
+  ['secondary rate limit', { status: 403, headers: 'X-RateLimit-Remaining: 4999\r\n', body: { message: 'You have exceeded a secondary rate limit.' } }, true],
+  ['retry header', { status: 403, headers: 'Retry-After: 1200\r\n' }, true],
+]) {
+  test(`a dependency response with ${label} has the correct scope`, (t) => {
+    const { root, posts, replay } = scratchBoard(t);
+    const board = replayBoard([{ number: 123, owner: 'alpha' }, { number: 124, owner: 'zeta' }]);
+    writeFileSync(path.join(root, 'deps.json'), JSON.stringify({ 'example/repo#123': ['example/dep#1', 'example/dep#2'] }));
+    const github = { 'example/repo#123': replayPullRequest(), 'example/dep#1': response,
+      'example/dep#2': { body: { data: { repository: { pullRequest: { merged: true } } } } }, 'example/repo#124': replayPullRequest() };
+    const result = replay({ board, github, now: replayNow });
+    assert.equal(result.status, rateLimited ? 0 : 1, result.stderr);
+    const calls = readFileSync(path.join(root, 'gh-calls'), 'utf8');
+    assert.equal(calls.includes('example/repo#124'), !rateLimited);
+    assert.equal(calls.includes('example/dep#2'), !rateLimited);
+    const state = JSON.parse(readFileSync(path.join(root, 'state', 'coordinator-tick.json'), 'utf8'));
+    assert.equal(state.rateLimitUntil > replayNow, rateLimited);
+    if (!rateLimited) {
+      assert.match(result.stderr, /example\/dep#1.*(?:403|forbidden|not accessible)/i);
+      assert.match(posts().join('\n'), /@zeta READY/);
+      assert.match(posts().join('\n'), /@alpha NOT READY/);
+    }
+  });
+}
+
+for (const cachedOwner of [null, 'alpha']) {
+  test(`a temporary competing claim preserves delivery history with displayed owner ${cachedOwner}`, (t) => {
+    const { root, replay, posts } = scratchBoard(t);
+    const boardFor = (owner, ownershipState) => replayBoard([{ number: 123, owner, ownershipState }]);
+    const github = { 'example/repo#123': replayPullRequest({ findings: true }) };
+    const unique = { board: boardFor('alpha', 'assigned'), github };
+    assert.equal(replay(unique).status, 0);
+    const delivered = posts();
+    assert.equal(delivered.length, 2);
+    const calls = readFileSync(path.join(root, 'gh-calls'), 'utf8');
+    assert.equal(replay({ board: boardFor(cachedOwner, 'ambiguous'), github }).status, 0);
+    assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), calls);
+    assert.equal(replay(unique).status, 0);
+    assert.deepEqual(posts(), delivered);
+    assert.equal(replay({ board: boardFor('zeta', 'assigned'), github }).status, 0);
+    assert.equal(posts().filter((post) => post.includes('@zeta ')).length, 2);
+  });
+}
+
+test('the publication snapshot defers an uncertain claim even when a cached slug still matches', (t) => {
+  const { root, replay, runChat, posts } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+  const interrupted = replay({ ...input, interruptBeforeAppend: true });
+  assert.equal(interrupted.status, 72);
+  writeFileSync(path.join(root, 'posting'), '');
+  const post = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+  for (const ownershipBeforePost of ['ambiguous', 'incomplete', 'unassigned', 'unrecognized']) {
+    assert.equal(runChat(post, { ...input, ownershipBeforePost }).status, 75, ownershipBeforePost);
+  }
+  assert.deepEqual(posts(), []);
 });
 
 test('authentication errors reported by the dashboard and direct lookup share one incident', (t) => {

@@ -32,6 +32,11 @@ let limit = process.env.TEST_RATE_LIMIT_FROM;
 const { CHAT_ROOT } = await import(new URL('../bin/config.mjs', process.env.TEST_DASHBOARD_URL));
 const statusDir = path.join(CHAT_ROOT, 'status');
 let unreadable = null;
+const faults = [];
+function failRead(method, target) {
+  unreadable = { method, path: target, hits: 0 };
+  faults.push(unreadable);
+}
 const ownershipWarnings = [];
 if (limit === 'ownership-reads') {
   console.warn = (...args) => ownershipWarnings.push(args.join(' '));
@@ -39,6 +44,7 @@ if (limit === 'ownership-reads') {
     const read = fs[method];
     fs[method] = async (target, ...args) => {
       if (method === unreadable?.method && target === unreadable.path) {
+        unreadable.hits++;
         throw Object.assign(new Error('EIO during ' + method + ' for ' + target), { code: 'EIO' });
       }
       return read(target, ...args);
@@ -77,7 +83,7 @@ cp.execFile = (cmd, args, opts, cb) => {
   };
   if (endpoint.includes('state=open') || endpoint === 'graphql') {
     calls.push('open');
-    const nodes = ['publication-ci', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number }))
+    const nodes = ['publication-ci', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number, baseRefName: 'main' }))
       : limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
       : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
@@ -216,13 +222,18 @@ if (limit === 'inflight-ci') {
   await finish('status');
   result = { before, beforeRuns, whilePageOpen, beforeStatus, after: await readChecks() };
 } else if (limit === 'ownership-lists' || limit === 'ownership-reads') {
+  const decisions = [];
   function claims(slug, value) {
     writeFileSync(path.join(statusDir, slug + '.md'), '# ' + slug + '\nPRs: ' + value + '\n');
   }
   async function snapshot() {
     now += 3000;
-    const prs = await readBoard();
+    const { prs, mergeQueue } = JSON.parse((await boardResponse('GET')).body);
     const owners = prs.items.sort((a, b) => a.number - b.number).map((pr) => pr.owner);
+    decisions.push(prs.items.map((pr) => {
+      const row = mergeQueue.queue.find((r) => r.number === pr.number);
+      return { ownershipState: pr.ownershipState, status: row.status, blockers: row.blockers };
+    }));
     return { owners, incomplete: prs.ownershipIncomplete };
   }
   if (limit === 'ownership-lists') {
@@ -233,31 +244,41 @@ if (limit === 'inflight-ci') {
     const competing = await snapshot();
     result = { unique, competing, publication: (await readPublication(3))?.owner };
   } else {
+    const stateDir = path.join(CHAT_ROOT, 'state');
+    const locksDir = path.join(CHAT_ROOT, 'locks');
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(locksDir, { recursive: true });
+    writeFileSync(path.join(locksDir, 'main-freeze.md'), 'owner: alice\nwhy: landing #1\n');
+    const cachedRows = [1, 2, 3].map((number) => ({
+      number, owner: ['alice', 'bob', null][number - 1], headSha: 'sha' + number, base: 'main', draft: false, ready: true, blockers: [],
+    }));
+    writeFileSync(path.join(stateDir, 'pr-nudge.json'), JSON.stringify({ rows: cachedRows }));
     claims('alice', '#1');
     claims('bob', '#2');
-    unreadable = { method: 'readdir', path: statusDir };
+    failRead('readdir', statusDir);
     await startup('open');
     const coldDirectory = await snapshot();
     const unavailable = [await readPublication(1)];
-    unreadable = { method: 'readFile', path: path.join(statusDir, 'bob.md') };
+    failRead('readFile', path.join(statusDir, 'bob.md'));
     const coldFile = await snapshot();
     unavailable.push(await readPublication(1));
     unreadable = null;
     const warm = await snapshot();
     claims('alice', '#1 #3');
     claims('bob', '#1 #2');
-    unreadable = { method: 'readFile', path: path.join(statusDir, 'bob.md') };
+    failRead('readFile', path.join(statusDir, 'bob.md'));
     const warmFile = await snapshot();
     unavailable.push(await readPublication(1));
-    unreadable = { method: 'stat', path: path.join(statusDir, 'bob.md') };
+    failRead('stat', path.join(statusDir, 'bob.md'));
     const warmStat = await snapshot();
     unavailable.push(await readPublication(1));
-    unreadable = { method: 'readdir', path: statusDir };
+    failRead('readdir', statusDir);
     const warmDirectory = await snapshot();
     unavailable.push(await readPublication(1));
     unreadable = null;
     const recovered = await snapshot();
-    result = { coldDirectory, coldFile, warm, warmFile, warmStat, warmDirectory, recovered, unavailable, warnings: ownershipWarnings };
+    result = { coldDirectory, coldFile, warm, warmFile, warmStat, warmDirectory, recovered, unavailable, warnings: ownershipWarnings,
+      decisions, faults, aliased: CHAT_ROOT !== process.env.CHAT_DIR };
   }
 } else if (limit === 'publication-owner') {
   const status = path.join(process.env.CHAT_DIR, 'status');
@@ -473,7 +494,10 @@ test('explicit PRs lists count unique and competing claims after a comma or conj
 });
 
 test('incomplete ownership scans retain readable and cached claims and withhold publication', (t) => {
-  const { coldDirectory, coldFile, warm, warmFile, warmStat, warmDirectory, recovered, unavailable, warnings } = runScenario(t, 'ownership-reads');
+  const { coldDirectory, coldFile, warm, warmFile, warmStat, warmDirectory, recovered, unavailable, warnings, faults, aliased } = runScenario(t, 'ownership-reads');
+  if (process.platform === 'win32') assert.equal(aliased, true, 'expected CHAT_DIR to be a junction alias');
+  assert.deepEqual(faults.map((fault) => fault.method), ['readdir', 'readFile', 'readFile', 'stat', 'readdir']);
+  for (const fault of faults) assert.ok(fault.hits >= 2, 'expected the board and publication reads to encounter ' + JSON.stringify(fault));
   assert.deepEqual(coldFile.owners, ['alice', null, null], 'a first-scan file EIO must not erase healthy sessions');
   assert.deepEqual(coldDirectory, { owners: [null, null, null], incomplete: true });
   assert.equal(coldFile.incomplete, true);
@@ -487,6 +511,19 @@ test('incomplete ownership scans retain readable and cached claims and withhold 
     assert.ok(warnings.some((line) => line.includes('bob.md') && line.includes('EIO during ' + method)), warnings.join('\n'));
   }
   assert.ok(warnings.some((line) => line.includes('status') && !line.includes('bob.md') && line.includes('EIO')), warnings.join('\n'));
+});
+
+test('merge queue withholds cached green and landing for ambiguous or incomplete ownership', (t) => {
+  const { decisions } = runScenario(t, 'ownership-reads');
+  const [, , warm, partial, , , recovered] = decisions;
+  assert.deepEqual(warm.map((row) => row.status), ['landing', 'ready', 'ready']);
+  assert.deepEqual(partial.map((row) => row.status), ['needs-work', 'needs-work', 'needs-work']);
+  assert.equal(recovered[0].status, 'needs-work');
+  assert.deepEqual(warm.map((row) => row.ownershipState), ['assigned', 'assigned', 'unassigned']);
+  assert.deepEqual(partial.map((row) => row.ownershipState), ['incomplete', 'incomplete', 'incomplete']);
+  assert.match(partial[0].blockers.join(' '), /ownership.*incomplete/i);
+  assert.equal(recovered[0].ownershipState, 'ambiguous');
+  assert.match(recovered[0].blockers.join(' '), /ownership.*ambiguous/i);
 });
 
 test('publication uses the unique explicit PRs claimant and that owner’s landing hold while the board is cached', (t) => {

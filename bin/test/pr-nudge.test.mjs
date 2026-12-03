@@ -24,18 +24,34 @@ import { syncBuiltinESMExports } from 'node:module';
 const mode = process.env.MOCK_GRAPH;
 if (mode === 'deadline-limit' || mode === 'early-limit') Date.now = () => 1700000000000;
 const midRun = mode === 'mid-run-limit';
-const items = mode.endsWith('-limit')
+const ownership = mode === 'ownership' ? JSON.parse(process.env.MOCK_NEXT_GRAPH) : null;
+const item = { number: 7, sha: 'board-head', baseRef: 'main', draft: false, hold: '', checks: { conclusion: 'success' } };
+const items = ownership ? [{ ...item, ...ownership.board }]
+  : mode.endsWith('-limit')
   ? Array.from({ length: 7 }, (_, i) => ({ number: 7 + i, owner: 'alpha', sha: 'board-head', baseRef: 'main' }))
   : [{ number: 7, sha: 'board-head', baseRef: 'main' }];
 let dashboardLimited = false;
 const pending = [];
-globalThis.fetch = async () => ({
+let publicationReads = 0;
+globalThis.fetch = async (url) => ({
   ok: true,
   headers: new Headers(midRun ? { 'X-Zippermerge-Rate-Limit-Until': dashboardLimited ? Date.now() + 900000 : '0' } : {}),
-  json: async () => ({ prs: { rateLimited: mode === 'backoff', items } }),
+  json: async () => {
+    if (ownership && new URL(url).searchParams.has('publication')) {
+      const live = ownership.live?.[publicationReads++] ?? ownership.board;
+      console.log('mock publication ' + publicationReads);
+      return { pr: { ...item, ...live } };
+    }
+    return { prs: { rateLimited: mode === 'backoff', ownershipIncomplete: ownership?.incomplete, items } };
+  },
 });
+let postAttempts = 0;
 cp.execFile = (cmd, args, opts, cb) => {
   if (cmd === 'bash') {
+    if (ownership?.retry && !postAttempts++) {
+      console.log('mock post failed');
+      return cb(new Error('temporarily unavailable'), '', '');
+    }
     console.log('mock owner note');
     cb(null, '', '');
     return;
@@ -44,6 +60,7 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (mode === 'backoff') throw new Error('Unexpected GitHub call during backoff');
   if (mode.endsWith('-limit')) console.log('mock GitHub call');
   const graphql = args[1] === 'graphql';
+  if (ownership && graphql) return cb(null, '${graph(completeReview)}', '');
   if (mode === 'early-limit') {
     if (args[1].endsWith('/pulls/7')) {
       pending.unshift(() => cb(new Error('gh failed'), 'HTTP/2.0 429\nRetry-After: 1200\r\n\r\n', 'HTTP 429'));
@@ -149,6 +166,40 @@ test('a complete review can mark a clean PR ready', (t) => {
   const { rows: [row] } = readState();
   assert.equal(row.ready, true);
   assert.deepEqual(row.blockers, []);
+});
+
+test('nudge withholds readiness and owner notes for ambiguous or incomplete ownership', (t) => {
+  const { run, readState } = fixture(t);
+  for (const scenario of [
+    { board: { owner: null, ownershipState: 'ambiguous' } },
+    { board: { owner: 'alice', ownershipState: 'incomplete' } },
+    { board: { owner: 'alice' }, incomplete: true },
+  ]) {
+    const { stdout } = run('ownership', JSON.stringify(scenario), 'board-head', 'main', '--post');
+    const row = readState().rows[0];
+    assert.equal(row.ready, false);
+    assert.match(row.blockers.join(' '), /ownership.*(ambiguous|incomplete)/i);
+    assert.doesNotMatch(stdout, /mock owner note/);
+  }
+});
+
+test('nudge revalidates assigned ownership before an owner note and again before a retry', (t) => {
+  const { run, readState } = fixture(t);
+  const board = { owner: 'alice', ownershipState: 'assigned' };
+  for (const live of [{ owner: 'bob', ownershipState: 'assigned' }, { owner: null, ownershipState: 'ambiguous' }]) {
+    const { stdout } = run('ownership', JSON.stringify({ board, live: [live] }), 'board-head', 'main', '--post');
+    assert.doesNotMatch(stdout, /mock owner note/);
+    assert.equal(readState().posted.alice, undefined);
+  }
+  const retry = { board, live: [board, { owner: 'alice', ownershipState: 'incomplete' }], retry: true };
+  const { stdout } = run('ownership', JSON.stringify(retry), 'board-head', 'main', '--post');
+  assert.match(stdout, /mock post failed/);
+  assert.match(stdout, /mock publication 2/);
+  assert.doesNotMatch(stdout, /mock owner note/);
+  assert.equal(readState().posted.alice, undefined);
+  const delivered = run('ownership', JSON.stringify({ board, live: [board] }), 'board-head', 'main', '--post');
+  assert.match(delivered.stdout, /mock owner note/);
+  assert.ok(readState().posted.alice);
 });
 
 test('a head change between the board and GitHub reads withholds readiness', (t) => {

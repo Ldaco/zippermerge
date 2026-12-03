@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -265,6 +265,71 @@ test('a delivery ID publishes one log record and survives archival', (t) => {
   assert.equal(run(...conflicting).status, 1);
   assert.deepEqual(readdirSync(path.join(chat, 'log')), ['archive']);
   assert.equal(readFileSync(path.join(chat, 'log', 'archive', name), 'utf8'), record);
+});
+
+for (const [policy, mask] of [['standard', '022'], ['private', '077'], ['group writable', '002'], ['default ACL', '077']]) {
+  test(`keyed and coordinator posts inherit ordinary record permissions under ${policy} policy`, (t) => {
+    const { chat } = scratchBoard(t);
+    const log = path.join(chat, 'log');
+    if (policy === 'default ACL') {
+      const acl = spawnSync('setfacl', ['-d', '-m', 'u::rwx,g::r-x,g:12345:rw-,m::rwx,o::---', log], { encoding: 'utf8' });
+      if (acl.error?.code === 'ENOENT' || /(?:operation|ACLs?) not supported/i.test(acl.stderr ?? '')) {
+        return t.skip('POSIX default ACLs are unavailable');
+      }
+      assert.ifError(acl.error);
+      assert.equal(acl.status, 0, acl.stderr);
+    }
+    const delivery = { id: '42', slug: 'coordinator', kind: 'note', text: 'completed notice' };
+    mkdirSync(path.join(chat, 'state'));
+    writeFileSync(path.join(chat, 'state', 'coordinator-tick.json'), JSON.stringify({ deliveries: { queue: delivery } }));
+    const records = [
+      ['writer'], ['writer', '--delivery-id', '41'], ['coordinator', '--delivery-id', delivery.id, '--coordinator-key', 'queue'],
+    ].map(([slug, ...options]) => {
+      const post = spawnSync('bash', ['-c', 'umask "$1"; shift; exec bash "$0" "$@"', script,
+        mask, 'post', slug, 'note', delivery.text, ...options], {
+        env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human' }, encoding: 'utf8',
+      });
+      assert.ifError(post.error);
+      assert.equal(post.status, 0, post.stderr);
+      const filename = /^POSTED log\/([^/\r\n]+\.md)$/.exec(post.stdout.trim())?.[1];
+      assert.ok(filename, post.stdout);
+      return path.join(log, filename);
+    });
+    const modes = records.map((file) => statSync(file).mode & 0o777);
+    assert.deepEqual(modes, modes.map(() => modes[0]), 'keyed and coordinator records must match the ordinary post');
+    if (policy === 'default ACL') {
+      const acls = records.map((file) => {
+        const result = spawnSync('getfacl', ['-c', '-n', file], { encoding: 'utf8' });
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr);
+        return result.stdout;
+      });
+      assert.match(acls[0], /^group:12345:rw-$/m);
+      assert.deepEqual(acls, acls.map(() => acls[0]));
+    }
+  });
+}
+
+test('a failed keyed link cleans its prepared record and preserves unrelated files', (t) => {
+  const { chat } = scratchBoard(t);
+  const log = path.join(chat, 'log');
+  const unrelated = path.join(log, '.post.unrelated');
+  writeFileSync(unrelated, 'keep this file\n');
+  const bashEnv = path.join(chat, 'fail-link.sh').replaceAll('\\', '/');
+  writeFileSync(bashEnv, [
+    'ln() {',
+    '  [[ ! -e "$3" && "$(tail -n 1 "$2")" == "completed notice" ]] || return 3',
+    '  echo "injected link failure" >&2; return 1',
+    '}',
+  ].join('\n'));
+  const failed = spawnSync('bash', [script, 'post', 'writer', 'note', 'completed notice', '--delivery-id', '42'], {
+    env: { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), BASH_ENV: bashEnv, ZM_HUMAN: 'human' }, encoding: 'utf8',
+  });
+  assert.ifError(failed.error);
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /injected link failure/);
+  assert.deepEqual(readdirSync(log).sort(), ['.post.unrelated', 'archive']);
+  assert.equal(readFileSync(unrelated, 'utf8'), 'keep this file\n');
 });
 
 test('a stalled archive allows a backoff checkpoint and the next coordinator tick', async (t) => {

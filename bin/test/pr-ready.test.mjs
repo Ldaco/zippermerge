@@ -176,6 +176,47 @@ test('a Codex approval comment clears only the same reviewer’s findings and mu
   }
 });
 
+for (const state of ['APPROVED', 'COMMENTED']) {
+  const stale = review({
+    id: 'stale', state, commit: { oid: HEAD },
+    body: `Codex review of ${OLD_HEAD} - Verdict: approve\n\nVerified the fix.`,
+    submittedAt: '2026-01-01T00:01:00Z',
+  });
+  const genuine = review({ id: 'independent', author: { login: 'another-reviewer' } });
+
+  test(`stale Codex headline on a ${state} review earns no body or inline credit`, async (t) => {
+    const check = (reviews, threads) => run(t, {
+      fixture: () => response(pullRequest({ reviews: connection(reviews), reviewThreads: connection(threads) })),
+    });
+    const inline = thread({ reviewId: stale.id });
+    for (const threads of [[], [inline]]) {
+      const blocked = await check([stale], threads);
+      assert.equal(blocked.code, 1, blocked.lines[0]);
+      assert.match(blocked.lines[0], /no real review on current head/);
+    }
+    const ready = await check([stale, genuine], [inline]);
+    assert.equal(ready.code, 0, ready.lines[0]);
+    assert.match(ready.lines[0], /realReviews=1 /);
+  });
+
+  test(`stale Codex headline on a ${state} review preserves earlier findings and change requests`, async () => {
+    const finding = review({
+      id: 'finding', state: 'CHANGES_REQUESTED', body: 'Verdict: findings', commit: { oid: OLD_HEAD },
+      url: 'https://github.com/acme/widgets/pull/123#pullrequestreview-1',
+    });
+    const pr = pullRequest({ reviews: connection([finding, stale, genuine]) });
+    const result = await checkPrReadiness(REPO, '123', {
+      dependencies: { byPr: new Map() }, request: () => response(pr), hasReviewClearance: () => true,
+    });
+    assert.equal(result.ready, false, result.line);
+    assert.match(result.line, /review findings from reviewer/);
+    assert.match(result.line, /changes requested by reviewer/);
+    assert.doesNotMatch(result.line, /no real review/);
+    assert.deepEqual(result.findings.map(({ id }) => id), [finding.id]);
+    assert.deepEqual(result.reviewClearances, []);
+  });
+}
+
 test('a later approval from the same reviewer clears their current-head change request', async (t) => {
   const requestChanges = review({ id: 'request', state: 'CHANGES_REQUESTED' });
   const approve = review({ id: 'approve', state: 'APPROVED', submittedAt: '2026-01-01T00:01:00Z', author: { login: 'Reviewer' } });
