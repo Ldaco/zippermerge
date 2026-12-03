@@ -1,135 +1,162 @@
-// Match a complete code span with a closing backtick run of exactly the opening length.
-const codeSpan = /(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/u;
+const codeSpan = /(?<!`)(`+)(?!`)([\s\S]+?)(?<!`)\1(?!`)/u;
 const inlineToken = new RegExp(`${codeSpan.source}|([A-Za-z0-9_$]+)|[^\\s]`, 'gu');
-const inlineComment = new RegExp(`${codeSpan.source}|<!--`, 'gu');
+const proseText = /<!--|[^`<\n]+|[\s\S]/u;
 const fingerprint = /^[\t ]*<!--[\t ]*zm-fp:[\t ]*([^:\s<>]+:[^:\s<>]+:[^\s<>]+)[\t ]*-->[\t ]*$/;
 
-function tokenize(text) {
-  return Array.from(text.matchAll(inlineToken), ({ 0: raw, 2: code, 3: word, index: start }) => ({
+function normalize(text) {
+  return text.trim().replace(/[\t ]*\n[\t ]*/g, ' ');
+}
+
+function* flush(state) {
+  const text = normalize(state.text);
+  state.text = '';
+  state.afterHardBreak = false;
+  if (!text) return;
+  const tokens = Array.from(text.matchAll(inlineToken), ({ 0: raw, 2: code, 3: word, index: start }) => ({
     kind: code !== undefined ? 'code' : word !== undefined ? 'word' : 'punct',
     value: code !== undefined ? code.trim() : raw,
     start,
     end: start + raw.length,
   }));
+  yield { section: state.section, text, tokens };
 }
 
-// A list continuation supplies the item's marker width in spaces. A quote
-// continuation supplies another '>'. Keep both when containers are nested.
-function fencedLine(line, state) {
-  let content = line.split('\t').reduce((prefix, part) => {
+// Interpret indentation relative to the containing lists and quotes. Peeking at
+// the next line must not change the current containers (it may be in a comment).
+function blockLine(raw, parents, fenced) {
+  let content = raw.split('\t').reduce((prefix, part) => {
     const tabWidth = 4 - (prefix.length % 4);
     return prefix + ' '.repeat(tabWidth) + part;
   });
-  const { containers } = state;
-  for (const [i, indent] of containers.entries()) {
-    const prefix = indent === '>' ? /^ {0,3}> ?/.exec(content)?.[0] : ' '.repeat(indent);
-    if (!prefix || (!content.startsWith(prefix) && content.trim())) {
-      containers.length = i;
-      state.fence = '';
-      break;
-    }
+  const containers = [];
+  for (const parent of parents) {
+    const prefix = parent === '>' ? /^ {0,3}> ?/.exec(content)?.[0] : ' '.repeat(parent);
+    if (!prefix || (!content.startsWith(prefix) && content.trim())) break;
+    containers.push(parent);
     content = content.slice(prefix.length);
   }
-  if (!state.fence) {
+  const left = containers.length < parents.length;
+  let entered = false;
+  if (!fenced || left) {
     let marker;
     while ((marker = /^ {0,3}(?:(>) ?|(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?! )| ))/.exec(content))) {
       containers.push(marker[1] || marker[0].length);
       content = content.slice(marker[0].length);
+      entered = true;
     }
   }
   const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
-  if (state.fence) {
-    if (delimiter && delimiter[1].startsWith(state.fence) && !delimiter[2].trim()) state.fence = '';
-    return true;
-  }
-  if (!delimiter || (delimiter[1][0] === '`' && delimiter[2].includes('`'))) return false;
-  state.fence = delimiter[1];
-  return true;
+  const fence = delimiter && !(delimiter[1][0] === '`' && delimiter[2].includes('`')) ? delimiter : null;
+  const heading = /^ {0,3}#{1,6}(?:[\t ]+(.*)|$)/.exec(content);
+  const escapedBreak = /(?:^|[^\\])(?:\\\\)*\\$/.test(raw);
+  return {
+    containers, left, entered, fence, heading, blank: !content.trim(),
+    indented: content.startsWith('    '), hardBreak: escapedBreak || / {2}$/.test(raw),
+    text: content, marker: fingerprint.exec(raw)?.[1],
+  };
 }
 
-// Empty lines mark boundaries even when an entire intervening block is invisible.
-function* visibleLines(body) {
-  const state = { fence: '', containers: [] };
-  let comment = false;
-  let standalone = false;
-  for (const line of body.split(/\r\n?|\n/)) {
-    if (!comment) {
-      if (fencedLine(line, state)) {
-        yield '';
-        continue;
-      }
-      const marker = fingerprint.exec(line);
-      if (marker) {
-        yield { fingerprint: marker[1] };
-        continue;
-      }
-      if (!line.includes('<!--')) {
-        yield line;
-        continue;
-      }
+// Scan a run of soft-wrapped lines together. A complete backtick span consumes
+// everything inside it, including comment delimiters and whole metadata lines.
+function* prose(rows, state) {
+  const starts = new Map();
+  const hardBreaks = new Set();
+  let source = '';
+  for (const row of rows) {
+    starts.set(source.length, row);
+    source += row.text + '\n';
+    if (row.hardBreak) hardBreaks.add(source.length - 1);
+  }
+  const inline = new RegExp(`${codeSpan.source}|${proseText.source}`, 'yu');
+  while (inline.lastIndex < source.length) {
+    // Only an exposed newline ends a hard break. Inside code or a comment,
+    // the inline token has already consumed it along with its surrounding text.
+    if (hardBreaks.has(inline.lastIndex)) {
+      if (state.text.endsWith('\\')) state.text = state.text.slice(0, -1);
+      const continues = state.afterHardBreak || Boolean(state.text.trim());
+      yield* flush(state);
+      state.afterHardBreak = continues;
+      inline.lastIndex++;
+      continue;
     }
-
-    let start = 0;
-    const fragments = [];
-    while (start < line.length) {
-      if (comment) {
-        const close = line.indexOf('-->', start);
-        if (close === -1) break;
-        start = close + 3;
-        comment = false;
-      }
-      inlineComment.lastIndex = start;
-      let match;
-      do {
-        match = inlineComment.exec(line);
-      } while (match && match[0] !== '<!--');
-      if (!match) {
-        fragments.push(line.slice(start));
-        break;
-      }
-      fragments.push(line.slice(start, match.index));
-      standalone = fragments.every((part) => !part.trim());
-      start = match.index + 4;
-      comment = true;
+    const row = starts.get(inline.lastIndex);
+    if (row?.indented && !state.afterHardBreak && !state.text.trim()) {
+      inline.lastIndex += row.text.length + 1;
+      continue;
     }
-    // Inline comments leave their surrounding prose in the same paragraph.
-    const visible = fragments.join(' ');
-    if (visible.trim()) yield comment || !fragments.at(-1) ? visible.trimEnd() : visible;
-    else if (!comment && standalone) yield '';
+    if (row?.marker) {
+      yield* flush(state);
+      yield { fingerprint: row.marker };
+      inline.lastIndex += row.text.length + 1;
+      continue;
+    }
+    const match = inline.exec(source);
+    if (match[0] !== '<!--') {
+      state.text += match[0];
+      continue;
+    }
+    const begin = source.lastIndexOf('\n', match.index - 1) + 1;
+    const standalone = !source.slice(begin, match.index).trim();
+    const close = source.indexOf('-->', inline.lastIndex);
+    if (close < 0) {
+      state.comment = standalone ? 'standalone' : 'inline';
+      state.text += ' ';
+      return;
+    }
+    inline.lastIndex = close + 3;
+    const end = source.indexOf('\n', inline.lastIndex);
+    if (standalone && !source.slice(inline.lastIndex, end).trim()) yield* flush(state);
+    else state.text += ' ';
   }
 }
 
 export function* reportTokens(body) {
-  let section = '';
-  const lines = [];
-  function* flush() {
-    if (lines.length) {
-      const text = lines.join(' ');
-      lines.length = 0;
-      yield { section, text, tokens: tokenize(text) };
+  const lines = body.split(/\r\n?|\n/);
+  const state = { section: '', text: '', comment: '', afterHardBreak: false };
+  let containers = [];
+  let fence = '';
+  let i = 0;
+  while (i < lines.length) {
+    let raw = lines[i++];
+    let row;
+    if (state.comment) {
+      const close = raw.indexOf('-->');
+      if (close < 0) continue;
+      raw = raw.slice(close + 3);
+      if (state.comment === 'standalone' && !raw.trim()) yield* flush(state);
+      state.comment = '';
+      if (!raw.trim()) continue;
+      // A suffix after --> is inline content on its original line.
+      const { text, hardBreak } = blockLine(raw, [], false);
+      row = { text, hardBreak };
+    } else {
+      row = blockLine(raw, containers, fence);
+      containers = row.containers;
+      if (row.left) fence = '';
+      if (fence) {
+        if (row.fence?.[1].startsWith(fence) && !row.fence[2].trim()) fence = '';
+        continue;
+      }
+      if (row.left || row.entered || row.fence || row.blank || row.heading) yield* flush(state);
+      if (row.fence) fence = row.fence[1];
+      if (row.fence || row.blank) continue;
+      if (row.heading) {
+        yield* prose([{ text: row.heading[1] ?? '' }], state);
+        state.section = normalize(state.text).replace(/(?:^|[\t ]+)#+$/, '').trim().toLowerCase();
+        state.text = '';
+        continue;
+      }
     }
-  }
 
-  for (const line of visibleLines(body)) {
-    if (typeof line !== 'string') {
-      yield* flush();
-      yield line;
-      continue;
+    const rows = [row];
+    while (i < lines.length) {
+      const next = blockLine(lines[i], containers, false);
+      // Ordinary prose may lazily continue a list item or quote without its prefix.
+      if (next.entered || next.fence || next.blank || next.heading) break;
+      rows.push(next);
+      i++;
     }
-    const heading = /^ {0,3}#{1,6}(?:[\t ]+(.*)|$)/.exec(line);
-    if (heading) {
-      yield* flush();
-      section = (heading[1] ?? '').replace(/(?:^|[\t ]+)#+[\t ]*$/, '').trim().toLowerCase();
-      continue;
-    }
-    if (!line.trim()) {
-      yield* flush();
-      continue;
-    }
-    if (/^[\t ]*(?:[-*+]|\d{1,9}[.)])[\t ]+/.test(line)) yield* flush();
-    const escapedBreak = /(?:^|[^\\])(?:\\\\)*\\$/.test(line);
-    lines.push((escapedBreak ? line.slice(0, -1) : line).trim());
-    if (escapedBreak || / {2}$/.test(line)) yield* flush();
+    yield* prose(rows, state);
   }
-  yield* flush();
+  yield* flush(state);
 }

@@ -14,14 +14,22 @@ function list(endpoint) {
 
 function repositoryPaths(repo) {
   let files;
+  let complete = false;
   return {
     has(path) {
       if (!files) {
-        const { tree, truncated } = JSON.parse(github(`repos/${repo}/git/trees/HEAD`));
-        if (truncated) throw new Error(`Incomplete root tree for ${repo}`);
-        files = new Set(tree.filter(entry => entry.type === 'blob').map(entry => entry.path));
+        try {
+          const { tree, truncated } = JSON.parse(github(`repos/${repo}/git/trees/HEAD`));
+          files = new Set(tree.filter((entry) => entry.type === 'blob').map((entry) => entry.path));
+          complete = truncated === false;
+        } catch {
+          // Issues access can be granted without permission to read repository contents.
+          files = new Set();
+        }
+        if (!complete) console.warn(`Incomplete or unavailable root tree for ${repo}. Continuing with available citation evidence.`);
       }
-      return files.has(path);
+      if (files.has(path)) return true;
+      return complete ? false : undefined;
     },
   };
 }
