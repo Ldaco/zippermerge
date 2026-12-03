@@ -8,6 +8,8 @@ import { pathToFileURL } from 'node:url';
 
 const completeReview = {
   number: 7,
+  headRefOid: 'board-head',
+  updatedAt: '2026-01-01T00:00:00Z',
   reviewDecision: 'APPROVED',
   reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
 };
@@ -27,12 +29,12 @@ const mode = process.env.MOCK_GRAPH;
 if (mode === 'deadline-limit' || mode === 'early-limit') Date.now = () => 1700000000000;
 const midRun = mode === 'mid-run-limit';
 const ownership = mode === 'ownership' ? JSON.parse(process.env.MOCK_NEXT_GRAPH) : null;
-const item = { number: 7, sha: 'board-head', baseRef: 'main', draft: false, hold: '',
+const item = { number: 7, sha: 'board-head', updatedAt: '2026-01-01T00:00:00Z', baseRef: 'main', draft: false, hold: '',
   checks: { conclusion: 'success', checkRuns: 'success', commitStatus: 'none', total: 1 } };
 const items = ownership ? (Array.isArray(ownership.board) ? ownership.board : [ownership.board]).map((row) => ({ ...item, ...row }))
   : mode.endsWith('-limit')
   ? Array.from({ length: 7 }, (_, i) => ({ number: 7 + i, owner: 'alpha', sha: 'board-head', baseRef: 'main' }))
-  : [{ number: 7, sha: 'board-head', baseRef: 'main' }];
+  : [item];
 let dashboardLimited = false;
 const pending = [];
 globalThis.fetch = async (url) => ({
@@ -97,7 +99,9 @@ cp.execFile = (cmd, args, opts, cb) => {
     const data = JSON.parse('${graph(completeReview)}');
     const prs = data.data.repository.pullRequests;
     prs.nodes = items.map((pr) => ({
-      ...prs.nodes[0], number: pr.number, reviewDecision: ownership.reviews?.[pr.number] ?? prs.nodes[0].reviewDecision,
+      ...prs.nodes[0], number: pr.number, headRefOid: pr.sha, updatedAt: pr.updatedAt,
+      reviewDecision: ownership.reviews?.[pr.number] ?? prs.nodes[0].reviewDecision,
+      ...ownership.threadSnapshots?.[pr.number],
     }));
     return cb(null, JSON.stringify(data), '');
   }
@@ -307,6 +311,39 @@ test('a grouped nudge goes through one guarded publication lookup for both rows'
   }
 });
 
+for (const [name, change] of [
+  ['newer', { updatedAt: '2026-01-01T00:00:01Z' }], ['missing', { updatedAt: null }],
+]) {
+  test('grouped READY defers when the second PR has a ' + name + ' review revision at append', (t) => {
+    const { state, run, readState } = fixture(t);
+    const board = [7, 8].map((number) => ({ number, owner: 'alice' }));
+    const posted = { alice: { at: 123, sig: 'previous' } };
+    writeFileSync(state, JSON.stringify({ posted }));
+    const poll = (scenario, ...args) => run('ownership', JSON.stringify(scenario), 'board-head', 'main', ...args);
+    const { stdout } = poll({ board, live: [[{}, change]] }, '--post');
+    assert.doesNotMatch(stdout, /mock owner note/);
+    assert.deepEqual(readState().rows.map((row) => row.ready), [false, false]);
+    assert.deepEqual(readState().posted, posted);
+    if (change.updatedAt) {
+      poll({ board: [board[0], { ...board[1], ...change }], reviews: { 8: 'CHANGES_REQUESTED' } });
+      const next = readState().rows;
+      assert.equal(next[0].ready, true);
+      assert.deepEqual([next[1].headSha, next[1].ready, next[1].blockers], ['board-head', false, ['changes requested']]);
+    }
+  });
+}
+
+test('grouped READY requires head-bound review revisions from the initial thread scan', (t) => {
+  const { run, readState } = fixture(t);
+  const board = { number: 7, owner: 'alice' };
+  for (const changed of [{ headRefOid: 'previous-head' }, { updatedAt: '2025-12-31T23:59:00Z' }, { updatedAt: null }]) {
+    const { stdout } = run('ownership', JSON.stringify({ board, threadSnapshots: { 7: changed } }), 'board-head', 'main', '--post');
+    assert.equal(readState().rows[0].ready, false, JSON.stringify(changed));
+    assert.doesNotMatch(stdout, /mock owner note/);
+    assert.equal(readState().posted.alice, undefined);
+  }
+});
+
 test('nudge withholds readiness and posting when landing hold rules are malformed', (t) => {
   const { state, run, readState } = fixture(t);
   writeFileSync(path.join(path.dirname(state), 'pr-holds.json'), '{"byNumber":[]}');
@@ -355,8 +392,18 @@ const firstThreadPage = graph({
     pageInfo: { hasNextPage: true, endCursor: 'thread-100' },
   },
 });
-const lastThreadPage = (thread) => JSON.stringify({
-  data: { repository: { pullRequest: { reviewThreads: { nodes: [thread], pageInfo: { hasNextPage: false } } } } },
+const lastThreadPage = (thread, revision = {}) => JSON.stringify({
+  data: { repository: { pullRequest: { headRefOid: completeReview.headRefOid, updatedAt: completeReview.updatedAt,
+    reviewDecision: completeReview.reviewDecision, ...revision, reviewThreads: { nodes: [thread], pageInfo: { hasNextPage: false } } } } },
+});
+
+test('paginated nudge review requires a consistent revision, head and decision on every page', (t) => {
+  const { run, readState } = fixture(t);
+  for (const changed of [{ headRefOid: 'new-head' }, { updatedAt: '2026-01-02T00:00:00Z' },
+    { updatedAt: null }, { reviewDecision: 'CHANGES_REQUESTED' }]) {
+    run(firstThreadPage, lastThreadPage({ isResolved: true }, changed));
+    assert.equal(readState().rows[0].ready, false, JSON.stringify(changed));
+  }
 });
 
 test('readiness uses all review thread pages and withholds it if a later page fails', (t) => {

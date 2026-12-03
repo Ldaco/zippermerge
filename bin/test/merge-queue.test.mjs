@@ -15,7 +15,8 @@ const literalBackslash = 'literal\\backslash.mjs';
 const ciPrs = new Set([42, 57, 58, 59, 60, 61, 62]);
 const drafts = new Set([43, 66]);
 const updatedAt = (number) => number === 42 ? '2026-01-02T00:00:00Z' : '2026-01-01T00:00:00Z';
-const priorPrs = [57, 58, 59, 60, 65, 66, 67, 70, 71, 72, 74, 75, 76, 77, 78, 79];
+const priorPrs = [55, 56, 57, 58, 59, 60, 65, 66, 67, 70, 71, 72, 74, 75, 76, 77, 78, 79];
+const priorRevision = (number) => number === 55 ? '2025-12-31T23:59:00Z' : updatedAt(number);
 const priorHead = (number) => number === 65 ? 'previous-65' : String(number);
 const priorBase = (number) => [70, 72, 74, 75, 76, 77, 78].includes(number) ? 'release' : 'main';
 const liveBase = (number) => [71, 72, 75, 78, 79].includes(number) ? 'release' : 'main';
@@ -31,7 +32,7 @@ const holds = {
 if (process.env.ZM_TEST_FAKE_GH === '1') {
   if (process.env.ZM_TEST_SCENARIO === 'prior-readiness') {
     globalThis.fetch = async () => ({ json: async () => ({ prs: { items: priorPrs.map((number) => ({
-      number, owner: priorOwners[number], sha: priorHead(number), baseRef: priorBase(number), draft: false,
+      number, owner: priorOwners[number], sha: priorHead(number), updatedAt: priorRevision(number), baseRef: priorBase(number), draft: false,
       checks: { conclusion: ciPrs.has(number) ? 'success' : 'none' },
     })) } }) });
   }
@@ -145,7 +146,7 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
     assert.ok(prior.rows.find((row) => row.number === 74).blockers.includes('hold: lands via #42'));
     assert.ok(prior.rows.find((row) => row.number === 77).blockers.includes('hold: wait for release'));
     await writeFile(path.join(chat, 'state', 'pr-nudge.json'), JSON.stringify({ rows: [
-      ...prior.rows,
+      ...prior.rows.map((row) => row.number === 56 ? { ...row, reviewUpdatedAt: undefined } : row),
       { number: 44, blockers: ['hold: lands via #42'] },
       { number: 45, blockers: ['hold: lands via #123456'] },
       { number: 68, ready: true, ci: 'none', blockers: [] },
@@ -228,6 +229,11 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
         return [base, status];
       }), [['main', 'needs-work'], ['release', 'needs-work'], ['release', 'ready'], ['main', 'needs-work']]);
       for (const number of [70, 71, 73]) assert.ok(queue.get(number).blockers.includes('readiness not computed yet'));
+    });
+    await t.test('cached READY requires a matching review revision on the same head', () => {
+      const queue = new Map(board.mergeQueue.queue.map((row) => [row.number, row]));
+      assert.deepEqual([55, 56, 67].map((number) => queue.get(number).status), ['needs-work', 'needs-work', 'ready']);
+      assert.equal(prior.rows.find((r) => r.number === 55).reviewUpdatedAt, priorRevision(55));
     });
     await t.test('retargets recompute both riders and held blockers from current policy', () => {
       const queue = new Map(board.mergeQueue.queue.map((row) => [row.number, row]));
@@ -319,8 +325,10 @@ function fakeGh(args) {
       return { data: { repository: { pullRequests: { nodes, pageInfo } } } };
     }
     const cursor = args.includes('endCursor=more');
+    const prior = process.env.ZM_TEST_SCENARIO === 'prior-readiness';
     const nodes = (cursor ? numbers.slice(60) : numbers.slice(0, 60)).map((number) => ({
-      number, reviewDecision: null, reviewThreads: {
+      number, headRefOid: prior ? priorHead(number) : String(number), updatedAt: prior ? priorRevision(number) : updatedAt(number),
+      reviewDecision: null, reviewThreads: {
         pageInfo: { hasNextPage: false },
         nodes: number === 123456 ? [{ isResolved: false, comments: { totalCount: 1, nodes: [{ author: { login: 'reviewer' } }] }, last: { nodes: [{ author: { login: 'reviewer' } }] } }] : [],
       },

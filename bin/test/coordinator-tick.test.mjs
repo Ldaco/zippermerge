@@ -20,7 +20,7 @@ function scratchBoard(t) {
     import childProcess from 'node:child_process';
     import fs from 'node:fs';
     import fsp from 'node:fs/promises';
-    import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+    import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
     import os from 'node:os';
     import path from 'node:path';
@@ -80,6 +80,10 @@ function scratchBoard(t) {
             const hold = pr && await readLandingHold(path.join(root, 'state', 'pr-holds.json'), pr).catch(() => null);
             return pr ? { ...pr, hold } : null;
           }));
+          if (replay.holdsAfterSnapshot !== undefined) {
+            mkdirSync(path.join(root, 'state'), { recursive: true });
+            writeFileSync(path.join(root, 'state', 'pr-holds.json'), replay.holdsAfterSnapshot);
+          }
           return Response.json({ pr: prs[0], prs });
         }
         return Response.json({ ...replay.board, prs: { ...prs, items } }, { headers: replay.headers });
@@ -109,7 +113,7 @@ function scratchBoard(t) {
           writeFileSync(path.join(root, 'interrupted-checkpoint.json'), JSON.stringify(args.slice(1)));
           process.exit(73);
         }
-        if (replay?.interruptBeforeAppend && args[1] === 'post') {
+        if (args[1] === 'post' && (replay?.interruptBeforeAppend || replay?.interruptBeforeKey === args.at(-1))) {
           writeFileSync(path.join(root, 'interrupted-post.json'), JSON.stringify(args.slice(1)));
           process.exit(72);
         }
@@ -397,6 +401,39 @@ function replayPullRequest({ findings = false, ...overrides } = {}) {
   return { body: { data: { repository: { pullRequest } } } };
 }
 
+for (const remainsActive of [false, true]) {
+  test(`finding notice revision defers a paused link and rechecks its ${remainsActive ? 'active' : 'dismissed'} review ID`, (t) => {
+    const { root, replay, runChat, posts } = scratchBoard(t);
+    const key = 'example/repo#123';
+    const input = { board: replayBoard(), github: { [key]: replayPullRequest({ findings: true }) }, now: replayNow };
+    assert.equal(replay({ ...input, interruptBeforeKey: '123:review-42' }).status, 72);
+    const post = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+    const updatedAt = '2026-12-01T21:00:01Z';
+    const board = replayBoard([{ number: 123, owner: 'agent', updatedAt }]);
+    const updated = replayPullRequest({ findings: true, updatedAt });
+    const reviews = updated.body.data.repository.pullRequest.reviews.nodes;
+    if (!remainsActive) reviews[0].state = 'DISMISSED';
+    reviews.push({ ...reviews[0], id: 'other-approval', state: 'APPROVED', body: 'Verified.', author: { login: 'another-reviewer' } });
+    const next = { board, github: { [key]: updated }, now: replayNow + 1000 };
+    for (const context of [next, { ...input, now: replayNow + 60000 }]) {
+      const delayed = runChat(post, context);
+      assert.equal(delayed.status, 75, delayed.stderr);
+      assert.ok(!posts().some((p) => p.includes(reviewLink)));
+    }
+    const recovered = replay(next);
+    assert.equal(recovered.status, 0, recovered.stderr);
+    assert.equal(posts().filter((p) => p.includes(reviewLink)).length, remainsActive ? 1 : 0);
+  });
+}
+
+test('finding notice revision requires a verified timestamp on the GitHub scan', (t) => {
+  const { replay, posts } = scratchBoard(t);
+  const reply = replayPullRequest({ findings: true, updatedAt: null });
+  const result = replay({ board: replayBoard(), github: { 'example/repo#123': reply } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!posts().some((p) => p.includes(reviewLink)));
+});
+
 test('final review proof rejects a paused READY after its review revision changes or its proof expires', (t) => {
   const { root, replay, runChat, posts } = scratchBoard(t);
   const number = 'example/repo#123';
@@ -582,7 +619,8 @@ test('a grouped owner nudge checks every row at the board append', (t) => {
   const { runChat, posts } = scratchBoard(t);
   const item = { owner: 'alpha', ownershipState: 'assigned' };
   const rows = [123, 124].map((number) => ({ number, owner: 'alpha', head: replayHead, draft: false,
-    baseRef: 'main', hold: '', ci: 'success', ciBlocker: null, ready: true }));
+    baseRef: 'main', hold: '', ci: 'success', ciBlocker: null, ready: true,
+    reviewDecision: 'APPROVED', unanswered: 0, reviewUpdatedAt }));
   const args = ['post', 'chat', 'note', '@alpha PR readiness: 2 of 2 ready to squash.', '--delivery-id', '123', '--nudge'];
   for (const [label, change] of [
     ['handoff', { owner: 'beta' }], ['ambiguous', { ownershipState: 'ambiguous' }],
@@ -1034,6 +1072,22 @@ test('publication rechecks a landing hold applied after READY was queued', (t) =
   assert.doesNotMatch(posts().join('\n'), /@agent READY/);
   assert.equal(replay(input).status, 0);
   assert.match(posts().join('\n'), /@agent NOT READY .*hold: wait for release/);
+});
+
+test('the locked publisher checks holds again after receiving the dashboard snapshot', (t) => {
+  const { root, replay, runChat, posts } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+  assert.equal(replay({ ...input, interruptBeforeAppend: true }).status, 72);
+  const args = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+  const holds = path.join(root, 'state', 'pr-holds.json');
+  for (const [rules, expected] of [
+    ['{"byNumber":{"123":"new freeze"}}', 75], ['{', 75], ['{"byNumber":{"456":"other"}}', 0],
+  ]) {
+    writeFileSync(holds, '{}');
+    const attempt = runChat(args, { ...input, holdsAfterSnapshot: rules });
+    assert.equal(attempt.status, expected, rules + ': ' + attempt.stderr);
+    assert.equal(posts().length, expected === 0 ? 1 : 0);
+  }
 });
 
 for (const [label, data, expected] of [

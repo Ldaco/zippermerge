@@ -41,6 +41,21 @@ const ownershipWarnings = [];
 let countPolicyReads = false;
 let pauseHolds;
 const policyReads = { sessions: 0, holds: 0 };
+let statusPause;
+if (limit === 'hold-after-scan') {
+  const read = fs.readFile;
+  fs.readFile = async (target, ...args) => {
+    if (statusPause && target === path.join(statusDir, 'alice.md')) {
+      statusPause.started();
+      await statusPause.until;
+    }
+    if (statusPause && target === path.join(CHAT_ROOT, 'state', 'pr-holds.json')) {
+      statusPause.holdRead = read(target, ...args);
+      return statusPause.holdRead;
+    }
+    return read(target, ...args);
+  };
+}
 if (limit === 'publication-batch') {
   const read = fs.readFile;
   const list = fs.readdir;
@@ -120,8 +135,8 @@ cp.execFile = (cmd, args, opts, cb) => {
     if (slowSweep && secondCiPass && limit === 'slow-sweep-inventory-failure') return send({}, 502, '', 'HTTP 502');
     const nodes = slowSweep ? Array.from({ length: 60 }, (_, i) => ({ number: 60 - i, headRefOid: 'sha' + (60 - i) }))
       : ['ci-budget', 'ci-large'].includes(limit) ? [{ number: 1, headRefOid: 'sha1' }, { number: 2, headRefOid: 'sha2' }]
-      : ['publication-ci', 'publication-batch', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number, baseRefName: 'main' }))
-      : limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
+      : ['publication-ci', 'publication-batch', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number, baseRefName: 'main', updatedAt: '2026-01-01T00:00:00Z' }))
+      : ['publication-owner', 'hold-after-scan'].includes(limit) ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
       : limit === 'ci-handoff' ? [{ number: 1, headRefOid: secondCiPass ? 'sha4' : 'sha1' }]
       : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
@@ -293,6 +308,27 @@ if (slowSweep) {
   await fire(() => { checks.get('status-1')(); checks.get('2')(200); checks.get('4')(200); });
   now += 3000;
   result = { before, during, afterFailure, completed: await readChecks() };
+} else if (limit === 'hold-after-scan') {
+  writeFileSync(path.join(statusDir, 'alice.md'), '# alice\nPRs: #1\n');
+  const state = path.join(CHAT_ROOT, 'state');
+  mkdirSync(state, { recursive: true });
+  const holds = path.join(state, 'pr-holds.json');
+  await startup('open');
+  result = [];
+  for (const update of ['{"byNumber":{"1":"freeze"}}', '{"byOwnerNonMainBase":{"alice":"release"}}', '{', '{"byNumber":{"2":"other"}}']) {
+    writeFileSync(holds, '{}');
+    let started, resume;
+    const waiting = new Promise((resolve) => { started = resolve; });
+    statusPause = { started, until: new Promise((resolve) => { resume = resolve; }) };
+    const response = readPublication(1);
+    await waiting;
+    if (statusPause.holdRead) await statusPause.holdRead;
+    writeFileSync(holds, update);
+    resume();
+    const row = await response;
+    result.push([row.owner, row.hold]);
+    statusPause = null;
+  }
 } else if (limit === 'publication-batch') {
   writeFileSync(path.join(statusDir, 'alice.md'), '# alice\nPRs: #1, #2\n');
   await startup('open');
@@ -361,6 +397,7 @@ if (slowSweep) {
     writeFileSync(path.join(locksDir, 'main-freeze.md'), 'owner: alice\nwhy: landing #1\n');
     const cachedRows = [1, 2, 3].map((number) => ({
       number, owner: ['alice', 'bob', null][number - 1], headSha: 'sha' + number, base: 'main', draft: false, ready: true, blockers: [],
+      reviewUpdatedAt: '2026-01-01T00:00:00Z', reviewDecision: null, unanswered: 0,
     }));
     writeFileSync(path.join(stateDir, 'pr-nudge.json'), JSON.stringify({ rows: cachedRows }));
     claims('alice', '#1');
@@ -713,6 +750,12 @@ test('publication sees failed and pending same-head reruns before combined statu
   assert.equal(beforeStatus[2].conclusion, 'unknown', 'green runs alone cannot confirm the combined status');
   assert.deepEqual(conclusions(beforeRuns), ['unknown', 'unknown', 'unknown'], 'the previous pass cannot confirm a rerun');
   assert.deepEqual(conclusions(after), ['failure', 'pending', 'success']);
+});
+
+test('publication sees hold rules changed while the ownership scan is paused', (t) => {
+  assert.deepEqual(runScenario(t, 'hold-after-scan'), [
+    ['alice', 'hold: freeze'], ['alice', 'hold: release'], ['alice', null], ['alice', ''],
+  ]);
 });
 
 test('group publication samples every PR after the last policy read and preserves request order', (t) => {

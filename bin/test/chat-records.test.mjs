@@ -448,6 +448,83 @@ test('a failed keyed link cleans its prepared record and preserves unrelated fil
   assert.equal(readFileSync(unrelated, 'utf8'), 'keep this file\n');
 });
 
+function unsupportedLinks(t, sender, fault = 'ENOTSUP') {
+  const { chat } = scratchBoard(t);
+  const log = path.join(chat, 'log');
+  const id = '71';
+  const slug = sender === 'nudge' ? 'chat' : 'writer';
+  const body = '@reader board notice';
+  const live = { number: 7, owner: 'reader', sha: 'a'.repeat(40), draft: false, baseRef: 'main', hold: '',
+    checks: { conclusion: 'success', checkRuns: 'success', commitStatus: 'none', total: 1 } };
+  const evidence = [{ number: 7, owner: 'reader', head: live.sha, draft: false, baseRef: 'main', hold: '',
+    ready: false, ci: 'success', ciBlocker: null }];
+  const stateDir = path.join(chat, 'state');
+  mkdirSync(stateDir);
+  writeFileSync(path.join(stateDir, 'coordinator-tick.json'), JSON.stringify({
+    deliveries: { queue: { id, slug, kind: 'note', text: body } },
+  }));
+  const bashEnv = path.join(chat, 'unsupported-links.sh').replaceAll('\\', '/');
+  writeFileSync(bashEnv, 'ln() { echo "ln: Operation not supported" >&2; return 1; }\n');
+  const mock = path.join(chat, 'unsupported-links.mjs');
+  writeFileSync(mock, `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const live = JSON.parse(process.env.TEST_LIVE_PR);
+    globalThis.fetch = async () => Response.json({ pr: live, prs: [live] });
+    fs.link = async (source, destination) => {
+      const fault = process.env.TEST_LINK_FAULT;
+      if (fault === 'collision') await fs.writeFile(destination, 'unrelated record', { flag: 'wx' });
+      if (fault === 'lost source') await fs.unlink(source);
+      throw Object.assign(new Error('injected ' + fault), { code: fault === 'EIO' ? 'EIO' : 'ENOTSUP' });
+    };
+    syncBuiltinESMExports();
+  `);
+  const args = [script, 'post', slug, 'note', body, '--delivery-id', id];
+  if (sender === 'coordinator') args.push('--coordinator-key', 'queue');
+  if (sender === 'nudge') args.push('--nudge');
+  const env = { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human', BASH_ENV: bashEnv,
+    TEST_LIVE_PR: JSON.stringify(live), NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(mock).href}`.trim() };
+  const post = (injected = fault) => {
+    const child = promisify(execFile)('bash', args, { env: { ...env, TEST_LINK_FAULT: injected }, windowsHide: true, timeout: 20000 });
+    child.child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') throw error; });
+    child.child.stdin.end(JSON.stringify(evidence));
+    return child;
+  };
+  return { log, body, post };
+}
+
+for (const sender of ['coordinator', 'nudge', 'keyed']) {
+  test(`unsupported hard links publish one complete ${sender} receipt across concurrent retries`, async (t) => {
+    const { log, body, post } = unsupportedLinks(t, sender);
+    const [first, second] = await Promise.all([post(), post()]);
+    assert.equal(first.stdout, second.stdout);
+    const name = /^POSTED log\/([^/\r\n]+\.md)$/.exec(first.stdout.trim())?.[1];
+    assert.ok(name, first.stdout);
+    assert.deepEqual(readdirSync(log).sort(), [name, 'archive'].sort());
+    assert.ok(readFileSync(path.join(log, name), 'utf8').endsWith('\n\n' + body + '\n'));
+    renameSync(path.join(log, name), path.join(log, 'archive', name));
+    assert.equal((await post()).stdout, first.stdout);
+    assert.deepEqual(readdirSync(log), ['archive']);
+  });
+}
+
+for (const fault of ['collision', 'lost source', 'EIO']) {
+  test(`unsupported hard link publication handles ${fault} without a partial receipt`, async (t) => {
+    const { log, body, post } = unsupportedLinks(t, 'coordinator', fault);
+    await assert.rejects(post());
+    const entries = readdirSync(log).filter((name) => name !== 'archive');
+    if (fault === 'collision') {
+      assert.equal(entries.length, 1);
+      assert.equal(readFileSync(path.join(log, entries[0]), 'utf8'), 'unrelated record');
+    } else {
+      assert.deepEqual(entries, []);
+      const retried = await post('ENOTSUP');
+      const name = retried.stdout.trim().replace(/^POSTED log\//, '');
+      assert.ok(readFileSync(path.join(log, name), 'utf8').endsWith('\n\n' + body + '\n'));
+    }
+  });
+}
+
 test('a stalled archive allows a backoff checkpoint and the next coordinator tick', async (t) => {
   const { chat, ok } = scratchBoard(t);
   const log = path.join(chat, 'log');

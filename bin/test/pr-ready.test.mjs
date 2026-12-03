@@ -11,6 +11,7 @@ import { checkPrReadiness, runPrReady } from '../pr-readiness.mjs';
 const REPO = 'acme/widgets';
 const HEAD = 'a'.repeat(40);
 const OLD_HEAD = 'b'.repeat(40);
+const REVIEW_UPDATED_AT = '2026-01-01T00:05:00Z';
 
 function connection(nodes, endCursor = null) {
   return { nodes, pageInfo: { hasNextPage: endCursor !== null, endCursor } };
@@ -30,7 +31,7 @@ function thread({ isResolved = true, isOutdated = false, reviewId, replyTo = nul
 
 function pullRequest(overrides = {}) {
   return {
-    state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: HEAD,
+    state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: HEAD, updatedAt: REVIEW_UPDATED_AT,
     author: { login: 'contributor' }, reviewDecision: null,
     commits: { nodes: [{ commit: { oid: HEAD, statusCheckRollup: { state: 'SUCCESS' } } }] },
     reviewThreads: connection([]), reviews: connection([review()]), ...overrides,
@@ -297,11 +298,11 @@ test('reads both connections beyond 100 and associates a late inline comment wit
     if (endCursor === 'thread-100') {
       assert.match(query, /reviewThreads\(first: 100, after: \$endCursor\)/);
       const lateThread = thread({ reviewId: 'review', isResolved: number === '123', isOutdated: true });
-      return response({ headRefOid: HEAD, reviewThreads: connection([lateThread]) });
+      return response({ headRefOid: HEAD, updatedAt: REVIEW_UPDATED_AT, reviewThreads: connection([lateThread]) });
     }
     if (endCursor === 'review-100') {
       assert.match(query, /reviews\(first: 100, after: \$endCursor\)/);
-      return response({ headRefOid: HEAD, reviews: connection([review({ body: '' })]) });
+      return response({ headRefOid: HEAD, updatedAt: REVIEW_UPDATED_AT, reviews: connection([review({ body: '' })]) });
     }
     return response(first);
   };
@@ -341,6 +342,26 @@ test('fails closed if the head changes while loading another page', async (t) =>
   assert.equal(code, 1);
   assert.match(lines[0], /PR head changed/);
 });
+
+for (const field of ['reviews', 'reviewThreads']) {
+  test(`paginated review revision must match before granting CLI readiness or clearance for ${field}`, async (t) => {
+    const finding = review({ id: 'finding', body: 'Verdict: findings', url: 'https://github.com/acme/widgets/pull/123#pullrequestreview-1' });
+    const approval = review({ id: 'approval', state: 'APPROVED', submittedAt: '2026-01-01T00:01:00Z' });
+    const first = pullRequest({ reviews: connection([finding, approval]) });
+    first[field].pageInfo = { hasNextPage: true, endCursor: 'more' };
+    for (const updatedAt of ['2026-01-01T00:06:00Z', undefined]) {
+      const continuation = { headRefOid: HEAD, updatedAt, [field]: connection([]) };
+      const cli = await run(t, { fixture: ({ endCursor }) => response(endCursor ? continuation : first) });
+      assert.equal(cli.code, 1, cli.lines[0]);
+      assert.match(cli.lines[0], /^NOT READY .*review revision/i);
+      const result = await checkPrReadiness(REPO, '123', {
+        dependencies: { byPr: new Map() }, request: (args) => response(args.includes('endCursor=more') ? continuation : first),
+      });
+      assert.equal(result.findings, null);
+      assert.deepEqual(result.reviewClearances, []);
+    }
+  });
+}
 
 for (const [label, overrides, reason] of [
   ['draft', { isDraft: true }, 'draft'],
