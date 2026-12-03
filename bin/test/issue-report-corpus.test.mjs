@@ -30,7 +30,7 @@ const expected = new Map([
   [1, [chat('max_main_migration', '93-104'), chat('migration', '322'), chat('claim-number', '339')]],
   [2, [chat('claim-number', '337-343'), chat('max_claimed_migration', '106-115'), chat('migration', '323')]],
   [3, [chat('claim_body', '140-142')]],
-  [4, [server('httphandler')]],
+  [4, [server('httphandler'), server('handlePost', '1262')]],
   [5, [server('handlepost')]],
   [6, [atc('sessioncolor')]],
   [7, [atc('drawscope'), atc('shapeSectors', '165'), atc('byOwner', '247-258')]],
@@ -65,7 +65,8 @@ const expected = new Map([
   [36, [server('CI_RANK', '805-843'), server('landingRank', '805-843'), server('landingSuggestion', '805-843')]],
   [37, [server('buildmergequeue')]],
   [38, [server('refreshprs')]],
-  [39, [server('refreshmqnudge'), server('MQ_NUDGE_EVERY_MS', '1340-1390'), server('MQ_MERGED_EVERY_MS', '1340-1390')]],
+  [39, [server('refreshmqnudge'), server('MQ_NUDGE_EVERY_MS', '1340-1390'),
+    server('MQ_MERGED_EVERY_MS', '1340-1390'), server('refreshMqMerged')]],
   [40, [nudge('main')]],
   [52, [dashboard('.tabs')]],
   [53, [dashboard('onkey')]],
@@ -138,10 +139,10 @@ const expected = new Map([
   [118, [capture('heavy-run-lock')]],
   [119, [chat('new-marker'), chat('new')]],
   [124, []],
-  [125, []],
-  [126, []],
+  [125, [capture('SLUG_RE', '294'), capture('SLUG_RE', '327')]],
+  [126, [server('refreshMqMerged', '1347')]],
   [127, [chat('warn_overlaps', '122-138')]],
-  [128, [chat('excl_write')]],
+  [128, [chat('excl_write'), chat('migration', '325-329'), chat('claim-number', '343'), chat('lock', '358')]],
   [129, [chat('archive')]],
   [130, []],
   [131, [timeline('ask-reconcile')]],
@@ -186,8 +187,14 @@ test('replays every standalone marker in issue-fingerprint-history.json', () => 
   }
 });
 
+function setextHeadings(body, underline) {
+  return body.replace(/^## (Summary|Where)[ \t]*\r?$/gm, (_, title) => `\n${title}\n${underline}`);
+}
+
 function* variants(body) {
   yield ['original', body];
+  const setext = setextHeadings(body, '---');
+  if (setext !== body) yield ['Setext section headings', setext];
 
   // Swap two complete sections, preserving any introductory text before them.
   const sections = body.split(/(?=^## )/m);
@@ -238,12 +245,22 @@ for (const { number, body } of reports) {
   });
 }
 
-test('historical issues #27 and #138 share the redact location', () => {
-  const keys = (number) => issueRecords(reports.find((r) => r.number === number).body)
-    .map(({ file, symbol }) => `${file}:${symbol.toLowerCase()}`);
-  const earlier = keys(27);
-  assert.deepEqual(keys(138).filter((key) => earlier.includes(key)), ['bin/capture.mjs:redact']);
-});
+for (const [older, newer, shared] of [
+  [27, 138, 'bin/capture.mjs:redact'],
+  [39, 126, 'dashboard/server.mjs:refreshmqmerged'],
+]) {
+  test(`historical issues #${older} and #${newer} share ${shared}`, () => {
+    const keys = (number, underline) => {
+      const { body } = reports.find((r) => r.number === number);
+      return issueRecords(underline ? setextHeadings(body, underline) : body)
+        .map(({ file, symbol }) => `${file}:${symbol.toLowerCase()}`);
+    };
+    for (const underline of [null, '===', '---']) {
+      const earlier = keys(older, underline);
+      assert.deepEqual(keys(newer, underline).filter((key) => earlier.includes(key)), [shared], underline);
+    }
+  });
+}
 
 const grouped = '(`CI_RANK`, `landingRank`, `landingSuggestion`)';
 const atcPositions = '`dashboard/views/atc.html:186`, `:292–323`, `:325–339` (`openPr`, `drawSequence`, `drawLanded`)';

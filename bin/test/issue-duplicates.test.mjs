@@ -71,12 +71,16 @@ const bsdHardening = issue(159, '', {
 });
 
 function fixture(t, issues, comments = {}, {
-  files = rootFiles, treeStatus = 'complete', bodyLength = 0, closeAfterPageOne, failures = [],
+  files = rootFiles, treeStatus = 'complete', bodyLength = 0, closeAfterPageOne, deleteCommentAfterPageOne, partialCommentsOn, failures = [], clock,
 } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'zm-issue-duplicates-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = path.join(dir, 'state.json');
-  writeFileSync(state, JSON.stringify({ issues, comments, failures, posts: [], attempts: [], treeLookups: 0, pages: [], issueStates: [] }));
+  const storedComments = Object.fromEntries(Object.entries(comments).map(([number, pages]) => {
+    let id = 0;
+    return [number, pages.map(page => page.map(comment => ({ id: ++id, ...comment })))];
+  }));
+  writeFileSync(state, JSON.stringify({ issues, comments: storedComments, failures, clock, posts: [], attempts: [], calls: [], treeLookups: 0, pages: [], issueStates: [] }));
   const readState = () => JSON.parse(readFileSync(state, 'utf8'));
   const emitter = path.join(dir, 'emit-issues.mjs');
   if (bodyLength) writeFileSync(emitter, `
@@ -95,12 +99,45 @@ function fixture(t, issues, comments = {}, {
     const state = ${JSON.stringify(state)};
     const endpoint = ${JSON.stringify(`repos/${repo}/issues`)};
     const execFile = childProcess.execFileSync;
+    const continuations = new Map();
+    const clock = JSON.parse(readFileSync(state, 'utf8')).clock;
+    if (clock !== undefined) {
+      globalThis.Date = class extends Date {
+        constructor(...args) { super(...(args.length ? args : [clock])); }
+        static now() { return clock; }
+      };
+    }
     childProcess.execFileSync = (command, [api, ...args], options) => {
       assert.equal(command, 'gh');
       assert.equal(api, 'api');
       const data = JSON.parse(readFileSync(state, 'utf8'));
-      const [resource, query] = args[0].split('?');
-      const params = new URLSearchParams(query);
+      const target = args[0];
+      data.calls.push(target);
+      writeFileSync(state, JSON.stringify(data));
+      const include = args.includes('--include');
+      const flags = args.slice(1).filter(arg => arg !== '--include');
+      const cursor = continuations.get(target);
+      if (target.startsWith('https://')) assert.ok(cursor, 'expected exactly the URL in Link rel="next"');
+      const url = new URL(target, 'https://api.github.com/');
+      const resource = cursor?.resource ?? url.pathname.slice(1);
+      const params = url.searchParams;
+      function response(body, link = '', status = '200 OK') {
+        const headers = ['HTTP/2.0 ' + status, 'Content-Type: application/json'];
+        if (link) headers.push('Link: <https://api.github.com/unused>; rel="first", <' + link + '>; rel="next"');
+        return (include ? headers.join('\r\n') + '\r\n\r\n' : '') + body;
+      }
+      function attempt(verb, number, value) {
+        data.attempts.push([verb, number, value]);
+        const failure = data.failures.find(f => f.verb === verb && f.number === number && f.value === value && f.remaining > 0);
+        if (failure) {
+          failure.remaining--;
+          data.failedAt = data.calls.length;
+        }
+        writeFileSync(state, JSON.stringify(data));
+        if (failure) throw Object.assign(new Error(failure.message), {
+          status: 1, stderr: failure.message, stdout: include ? failure.headers ?? '' : '',
+        });
+      }
       function list(pages) {
         assert.equal(params.get('per_page'), '100');
         const page = Number(params.get('page') ?? 1);
@@ -108,7 +145,7 @@ function fixture(t, issues, comments = {}, {
         const projection = resource === endpoint
           ? 'map({number, state, body: (.body // "")[:65537], isPullRequest: has("pull_request")})'
           : 'map((.body // "")[:65537] | if length > 65536 then null else . end)';
-        assert.deepEqual(args.slice(1), slurp ? ['--paginate', '--slurp'] : ['--jq', projection]);
+        assert.deepEqual(flags, slurp ? ['--paginate', '--slurp'] : ['--jq', projection]);
         data.pages.push([resource, slurp ? 'all' : page]);
         let items = pages.flat();
         if (resource === endpoint) {
@@ -118,23 +155,31 @@ function fixture(t, issues, comments = {}, {
           items = items.filter(row => stateFilter === 'all' || row.state === 'open');
           items.sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
         }
-        const batch = items.slice((page - 1) * 100, page * 100);
-        const response = slurp ? Array.from({ length: Math.ceil(items.length / 100) }, (_, i) => items.slice(i * 100, (i + 1) * 100)) : batch.map(row => {
+        const start = cursor ? items.findIndex(row => row.number === cursor.anchor) + 1 : (page - 1) * 100;
+        const batch = items.slice(start, start + 100);
+        const rows = slurp ? Array.from({ length: Math.ceil(items.length / 100) }, (_, i) => items.slice(i * 100, (i + 1) * 100)) : batch.map(row => {
           const characters = Array.from(row.body ?? '').slice(0, 65_537);
           if (resource !== endpoint) return characters.length > 65_536 ? null : characters.join('');
           return { number: row.number, state: row.state, body: characters.join(''), isPullRequest: 'pull_request' in row };
         });
+        let next = '';
+        if (resource === endpoint && start + batch.length < items.length) {
+          const anchor = batch.at(-1).number;
+          next = 'https://api.github.com/repositories/123/issues?state=' + params.get('state') + '&sort=created&direction=asc&per_page=100&after=YXJy%2B' + anchor + '%2FZQ%3D%3D&page=' + (page + 1);
+          continuations.set(next, { resource, anchor });
+        }
         if (resource === endpoint && page === 1 && ${JSON.stringify(closeAfterPageOne ?? null)} !== null) {
           data.issues.flat().find(row => row.number === ${JSON.stringify(closeAfterPageOne ?? null)}).state = 'closed';
         }
         writeFileSync(state, JSON.stringify(data));
         if (resource === endpoint && ${JSON.stringify(bodyLength)} > 0) {
           // A real child's stdout exercises the exact maxBuffer the CLI passes to gh.
-          return execFile(process.execPath, [${JSON.stringify(emitter)}], {
-            ...options, stdio: ['pipe', 'pipe', 'pipe'], input: JSON.stringify(response),
+          const body = execFile(process.execPath, [${JSON.stringify(emitter)}], {
+            ...options, stdio: ['pipe', 'pipe', 'pipe'], input: JSON.stringify(rows),
           });
+          return response(body, next);
         }
-        return JSON.stringify(response);
+        return response(JSON.stringify(rows), next);
       }
       if (resource === endpoint) {
         assert.equal(params.get('sort'), 'created');
@@ -142,7 +187,7 @@ function fixture(t, issues, comments = {}, {
         return list(data.issues);
       }
       if (resource === ${JSON.stringify(`repos/${repo}/git/trees/HEAD`)}) {
-        assert.deepEqual(args.slice(1), []);
+        assert.deepEqual(flags, []);
         data.treeLookups++;
         writeFileSync(state, JSON.stringify(data));
         const status = ${JSON.stringify(treeStatus)};
@@ -151,45 +196,87 @@ function fixture(t, issues, comments = {}, {
           throw Object.assign(new Error(message), { status: 1, stderr: message });
         }
         const files = ${JSON.stringify(files)};
-        return JSON.stringify({ truncated: status === 'truncated', tree: files.map(path => ({ path, type: 'blob' })) });
+        return response(JSON.stringify({ truncated: status === 'truncated', tree: files.map(path => ({ path, type: 'blob' })) }));
+      }
+      if (resource === 'graphql') {
+        assert.ok(include, 'comment reads need rate-limit headers');
+        const fields = Object.fromEntries(flags.filter(arg => /^(query|owner|name|number|cursor)=/.test(arg)).map(arg => {
+          const equals = arg.indexOf('=');
+          return [arg.slice(0, equals), arg.slice(equals + 1)];
+        }));
+        assert.equal(fields.owner + '/' + fields.name, ${JSON.stringify(repo)});
+        assert.match(fields.query, /comments\s*\(\s*first\s*:\s*100/);
+        for (const field of ['after', 'nodes', 'body', 'pageInfo', 'hasNextPage', 'endCursor']) assert.ok(fields.query.includes(field), field);
+        assert.ok(flags.includes('--jq'));
+        const projection = flags[flags.indexOf('--jq') + 1];
+        for (const field of ['pageInfo', 'bodies', '65537']) assert.ok(projection.includes(field), field);
+        const number = Number(fields.number);
+        const commentPages = data.comments[number] ?? [[]];
+        const all = commentPages.flat();
+        const prior = fields.cursor && continuations.get(fields.cursor);
+        if (fields.cursor) assert.equal(prior?.issue, number, 'use the exact previous endCursor for this issue');
+        const page = prior ? prior.page + 1 : 1;
+        attempt('GET', number, page);
+        data.pages.push([endpoint + '/' + number + '/comments', page]);
+        if (number === ${JSON.stringify(partialCommentsOn ?? null)}) {
+          writeFileSync(state, JSON.stringify(data));
+          return response(JSON.stringify({ errors: [{ message: 'Comments unavailable' }], pageInfo: null, bodies: [] }));
+        }
+        const start = prior ? all.findIndex(comment => comment.id === prior.anchor) + 1 : 0;
+        const batch = all.slice(start, start + 100);
+        const lastId = batch.at(-1)?.id;
+        const endCursor = batch.length ? 'Y3Vyc29yLw==' + number + ':' + lastId : null;
+        if (endCursor) continuations.set(endCursor, { issue: number, anchor: lastId, page });
+        const bodies = batch.map(({ body }) => Array.from(body ?? '').length > 65_536 ? null : body);
+        const hasNextPage = start + batch.length < all.length;
+        deleteFirstComment(number, page);
+        writeFileSync(state, JSON.stringify(data));
+        return response(JSON.stringify({ pageInfo: { hasNextPage, endCursor }, bodies }));
+      }
+      function deleteFirstComment(number, page) {
+        if (page === 1 && number === ${JSON.stringify(deleteCommentAfterPageOne ?? null)}) {
+          for (const batch of data.comments[number]) {
+            const index = batch.findIndex(comment => comment.id === 1);
+            if (index !== -1) batch.splice(index, 1);
+          }
+        }
       }
       const match = /^(.*)\/(\d+)\/comments$/.exec(resource);
       assert.equal(match?.[1], endpoint, 'unexpected GitHub API endpoint: ' + resource);
       const number = Number(match[2]);
-      function attempt(verb, value) {
-        data.attempts.push([verb, number, value]);
-        const failure = data.failures.find(f => f.verb === verb && f.number === number && f.value === value && f.remaining > 0);
-        if (failure) failure.remaining--;
+      if (url.search) {
+        const page = Number(params.get('page') ?? 1);
+        attempt('GET', number, page);
+        const result = list(data.comments[number] ?? [[]]);
+        deleteFirstComment(number, page);
         writeFileSync(state, JSON.stringify(data));
-        if (failure) throw Object.assign(new Error(failure.message), {
-          status: 1, stderr: failure.message, stdout: args.includes('--include') ? failure.headers ?? '' : '',
-        });
-      }
-      if (query) {
-        attempt('GET', Number(params.get('page') ?? 1));
-        return list(data.comments[number] ?? [[]]);
+        return result;
       }
       const [method, verb, field, body] = args.slice(1).filter(arg => arg !== '--include');
       assert.deepEqual([method, verb, field], ['--method', 'POST', '-f']);
       assert.match(body, /^body=possible duplicate of #\d+$/);
-      attempt('POST', Number(body.split('#')[1]));
+      attempt('POST', number, Number(body.split('#')[1]));
       const comment = { body: body.slice(5) };
-      (data.comments[number] ??= [[]])[0].push(comment);
+      const batches = data.comments[number] ??= [[]];
+      batches.at(-1).push({ ...comment, id: (batches.flat().at(-1)?.id ?? 0) + 1 });
       data.posts.push({ number, ...comment });
       writeFileSync(state, JSON.stringify(data));
-      return JSON.stringify(comment);
+      return response(JSON.stringify(comment), '', '201 Created');
     };
     syncBuiltinESMExports();
   `);
   return {
     run: (...args) => spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, cli, repo, ...args], {
-      encoding: 'utf8', env: { ...process.env, ZM_ISSUE_DUPLICATES_STATE_DIR: path.join(dir, 'denials') },
+      encoding: 'utf8', timeout: clock === undefined ? undefined : 10_000,
+      env: { ...process.env, GH_HOST: 'github.com', ZM_ISSUE_DUPLICATES_STATE_DIR: path.join(dir, 'denials') },
     }),
     posts: () => readState().posts,
     treeLookups: () => readState().treeLookups,
     pages: () => readState().pages,
     issueStates: () => readState().issueStates,
     attempts: verb => readState().attempts.filter(([method]) => method === verb).map(([, number, value]) => [number, value]),
+    callsAfterFailure: () => { const data = readState(); return data.calls.slice(data.failedAt); },
+    advance: ms => { const data = readState(); data.clock += ms; writeFileSync(state, JSON.stringify(data)); },
     reopen: number => {
       const data = readState();
       data.issues.flat().find(row => row.number === number).state = 'open';
@@ -197,14 +284,15 @@ function fixture(t, issues, comments = {}, {
     },
     addComment: (number, body) => {
       const data = readState();
-      (data.comments[number] ??= [[]])[0].push({ body });
+      const batches = data.comments[number] ??= [[]];
+      batches.at(-1).push({ body, id: (batches.flat().at(-1)?.id ?? 0) + 1 });
       writeFileSync(state, JSON.stringify(data));
     },
   };
 }
 
 test('finds #9 and #20 by file and symbol across open-issue pages', (t) => {
-  const otherIssues = Array.from({ length: 97 }, (_, i) => ({ number: 100 + i, state: 'open', body: null }));
+  const otherIssues = Array.from({ length: 98 }, (_, i) => ({ number: 100 + i, state: 'open', body: null }));
   const { run, posts } = fixture(t, [
     [suffixOrder, issue(2, 'chat.sh:new:closed', { state: 'closed' }), issue(3, 'chat.sh:new:pr', { pull_request: {} }), ...otherIssues],
     [markerSkips, issue(21, 'other.sh:new:different-file'), issue(22, 'chat.sh:post:different-symbol'), issue(23, 'chat.sh:new')],
@@ -226,7 +314,7 @@ test('closing an issue after page one cannot hide the open pair across pages', (
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '#101 possible duplicate of #100 (worker.mjs:drain)');
   assert.deepEqual(posts(), [{ number: 101, body: 'possible duplicate of #100' }]);
-  assert.deepEqual(issueStates(), ['all', 'all']);
+  assert.deepEqual(issueStates(), ['open', 'open']);
 });
 
 test('scans nine pages larger in aggregate than the former 32 MiB gh stdout limit', (t) => {
@@ -248,7 +336,7 @@ test('scans nine pages larger in aggregate than the former 32 MiB gh stdout limi
   assert.equal(result.stdout.trim(), '#900 possible duplicate of #1 (worker.mjs:drain)');
   assert.deepEqual(posts(), [{ number: 900, body: 'possible duplicate of #1' }]);
   const requested = pages().filter(([resource]) => resource === `repos/${repo}/issues`).map(([, page]) => page);
-  assert.deepEqual(requested, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(requested, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
 });
 
 test('reads the last supported Unicode character and bounds parsing of an oversized report', (t) => {
@@ -957,6 +1045,38 @@ test('an oversized comment beginning with a duplicate notice does not suppress a
   assert.deepEqual(posts(), [{ number: 20, body: 'possible duplicate of #9' }]);
 });
 
+test('deleting comment 1 after page one does not hide the existing notice at comment 101', (t) => {
+  const firstPage = Array.from({ length: 100 }, (_, i) => ({ body: `Comment ${i + 1}` }));
+  const { run, attempts, posts } = fixture(t, [[markerSkips, suffixOrder]], {
+    20: [firstPage, [{ body: 'possible duplicate of #9' }]],
+  }, { deleteCommentAfterPageOne: 20 });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#20 possible duplicate of #9 (chat.sh:new)');
+  assert.deepEqual(attempts('GET'), [[20, 1], [20, 2]]);
+  assert.deepEqual(posts(), []);
+});
+
+test('finds the shared Where symbol in original #39 and #126', (t) => {
+  const originals = round12Reports.filter(({ number }) => [39, 126].includes(number)).map(row => ({ ...row, state: 'open' }));
+  const { run, posts } = fixture(t, [originals]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#126 possible duplicate of #39 (dashboard/server.mjs:refreshMqMerged)');
+  assert.deepEqual(posts(), [{ number: 126, body: 'possible duplicate of #39' }]);
+});
+
+test('matches #27 and #138 with setext Summary and Where headings', (t) => {
+  const originals = round12Reports.filter(({ number }) => [27, 138].includes(number)).map(row => ({
+    ...row, state: 'open', body: row.body.replace(/^## Summary$/gm, 'Summary\n=======').replace(/^## Where$/gm, 'Where\n-----'),
+  }));
+  const { run, posts } = fixture(t, [originals]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#138 possible duplicate of #27 (bin/capture.mjs:redact)');
+  assert.deepEqual(posts(), [{ number: 138, body: 'possible duplicate of #27' }]);
+});
+
 const twoPairs = [[
   issue(1, 'worker.mjs:drain:a'), issue(2, 'worker.mjs:drain:b'),
   issue(3, 'other.mjs:scan:c'), issue(4, 'other.mjs:scan:d'),
@@ -966,6 +1086,14 @@ const bothFindings = [
   '#4 possible duplicate of #3 (other.mjs:scan)',
 ];
 const laterPost = { number: 4, body: 'possible duplicate of #3' };
+
+test('partial GraphQL comment data cannot authorize a new comment on that issue', (t) => {
+  const { run, posts } = fixture(t, twoPairs, {}, { partialCommentsOn: 2 });
+  const result = run('--comment');
+  assert.notEqual(result.status, 0);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), bothFindings);
+  assert.deepEqual(posts(), [laterPost]);
+});
 
 for (const [code, message] of [
   [403, 'gh: This conversation has been locked (HTTP 403)'],
@@ -996,19 +1124,14 @@ for (const [code, message] of [
   });
 }
 
-for (const [description, verb, message, headers] of [
-  ['rate-limited POST', 'POST', 'gh: API rate limit exceeded (HTTP 403)'],
-  ['POST with a Retry-After header', 'POST', 'gh: Forbidden (HTTP 403)', 'HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n{}'],
-  ['POST with an exhausted rate limit', 'POST', 'gh: Forbidden (HTTP 403)', 'HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n\r\n{}'],
-  ['POST with a secondary limit in the response body', 'POST', 'gh: Forbidden (HTTP 403)',
-    'HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 12\r\n\r\n{"message":"You have exceeded a secondary rate limit."}'],
+for (const [description, verb, message] of [
   ['timed-out POST', 'POST', 'spawnSync gh ETIMEDOUT'],
   ['denied GET of existing comments', 'GET', 'gh: Resource not accessible by integration (HTTP 403)'],
   ['transient GET of existing comments', 'GET', 'gh: Service Unavailable (HTTP 503)'],
 ]) {
   test(`a ${description} leaves the later pair usable and the failed pair eligible on rerun`, (t) => {
     const { run, posts, attempts } = fixture(t, twoPairs, {}, {
-      failures: [{ verb, number: 2, value: 1, message, headers, remaining: 1 }],
+      failures: [{ verb, number: 2, value: 1, message, remaining: 1 }],
     });
     const first = run('--comment');
     assert.notEqual(first.status, 0);
@@ -1022,6 +1145,36 @@ for (const [description, verb, message, headers] of [
     assert.deepEqual(second.stdout.trim().split(/\r?\n/), bothFindings);
     assert.deepEqual(attempts('POST'), [...initialPosts, [2, 1]]);
     assert.deepEqual(posts(), [laterPost, { number: 2, body: 'possible duplicate of #1' }]);
+  });
+}
+
+const scanClock = Date.UTC(2030, 0, 1);
+const primaryReset = scanClock / 1000 + 120;
+for (const [description, verb, message, headers] of [
+  ['rate-limit error text', 'POST', 'gh: API rate limit exceeded (HTTP 403)', ''],
+  ['write Retry-After', 'POST', 'gh: Forbidden (HTTP 403)', 'HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n{}'],
+  ['read Retry-After', 'GET', 'gh: Too Many Requests (HTTP 429)', 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n{}'],
+  ['exhausted primary quota', 'POST', 'gh: Forbidden (HTTP 403)', `HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: ${primaryReset}\r\n\r\n{}`],
+  ['a secondary limit on a read', 'GET', 'gh: Forbidden (HTTP 403)',
+    'HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 12\r\n\r\n{"message":"You have exceeded a secondary rate limit."}'],
+]) {
+  test(`${description} suspends all remaining GitHub work and preserves every finding`, (t) => {
+    const { run, posts, attempts, callsAfterFailure, advance } = fixture(t, twoPairs, {}, {
+      clock: scanClock, failures: [{ verb, number: 2, value: 1, message, headers, remaining: 1 }],
+    });
+    const first = run('--comment');
+    assert.equal(first.status, 1, first.stderr);
+    assert.deepEqual(first.stdout.trim().split(/\r?\n/), bothFindings);
+    assert.match(first.stderr, /retry|cooldown|backoff|rate.limit/i);
+    assert.deepEqual(callsAfterFailure(), []);
+    assert.deepEqual(attempts('GET'), [[2, 1]]);
+    assert.deepEqual(attempts('POST'), verb === 'POST' ? [[2, 1]] : []);
+    assert.deepEqual(posts(), []);
+    advance(24 * 60 * 60 * 1000);
+    const later = run('--comment');
+    assert.equal(later.status, 0, later.stderr);
+    assert.deepEqual(later.stdout.trim().split(/\r?\n/), bothFindings);
+    assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }, laterPost]);
   });
 }
 

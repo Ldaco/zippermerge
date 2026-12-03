@@ -69,3 +69,34 @@ for (const [name, text, values] of [
     assert.deepEqual(evidence(['## Where', text]), values.map(value => 'where `' + value + '`'));
   });
 }
+
+for (const underline of ['=====', '---', '   ===  ']) {
+  test(`reads report sections with Setext underline ${JSON.stringify(underline)}`, () => {
+    assert.deepEqual(evidence([
+      'Summary', underline, 'Since #50, `redact` is quadratic.', '',
+      'Where', underline, '`bin/capture.mjs:153`.', '',
+      'Suggested fix', underline, 'Anchor the `scheme`.',
+    ]), ['summary `redact`', 'where `bin/capture.mjs:153`', 'suggested fix `scheme`']);
+  });
+}
+
+for (const [name, lines, section] of [
+  ['multiline title consumes its entire paragraph', ['Earlier text', 'Where', '---'], 'earlier text where'],
+  ['blockquote heading', ['> Where', '> ---'], 'where'],
+  ['list item heading', ['- Where', '  ==='], 'where'],
+  ['unquoted underline after a quotation', ['> Where', '---'], 'actual'],
+  ['unindented underline after a list item', ['- Where', '---'], 'actual'],
+  ['thematic break after a blank line', ['Where', '', '---'], 'actual'],
+  ['spaced thematic break', ['Where', '- - -'], 'actual'],
+  ['asterisk thematic break', ['Where', '***'], 'actual'],
+  ['indented underline', ['Where', '    ==='], 'actual'],
+  ['fenced heading example', ['~~~', 'Where', '===', '~~~'], 'actual'],
+  ['indented heading example', ['    Where', '    ---'], 'actual'],
+  ['heading inside a comment', ['<!--', 'Where', '---', '-->'], 'actual'],
+  ['comment separates title and underline', ['Where', '<!-- hidden -->', '---'], 'actual'],
+  ['ATX heading has no pending Setext title', ['## Expected', '---'], 'expected'],
+]) {
+  test(`distinguishes Setext headings at the ${name} boundary`, () => {
+    assert.deepEqual(evidence(['## Actual', ...lines, '`live.mjs:fix`']), [section + ' `live.mjs:fix`']);
+  });
+}

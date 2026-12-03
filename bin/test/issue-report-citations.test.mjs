@@ -104,3 +104,41 @@ for (const [label, summary, files, expected] of [
     assert.deepEqual(issueRecords(`## Summary\n${summary}\n\n## Where\n${files}`), expected);
   });
 }
+
+for (const [label, passage, expected] of [
+  ['named failure after a file', '`src/queue.mjs:40–50` handles retries. `refresh` drops errors.',
+    [cite('src/queue.mjs', 'refresh')]],
+  ['named failure after a cited symbol', '`src/queue.mjs:40` (`schedule`). `refresh` swallows errors.',
+    [cite('src/queue.mjs', 'schedule', '40'), cite('src/queue.mjs', 'refresh')]],
+  ['explicit local line', '`src/queue.mjs:40` handles retries. `refresh` returns at line 53 on error.',
+    [cite('src/queue.mjs', 'refresh', '53')]],
+  ['approximate parenthetical line after a named path', '`src/router.mjs` receives requests. `check` (~line 15) checks hosts.',
+    [cite('src/router.mjs', 'check', '15')]],
+  ['passive predicate with explicit lines', '`src/queue.mjs:40` handles retries. `VALID` is applied only at lines 3 and 12.',
+    [cite('src/queue.mjs', 'VALID', '3'), cite('src/queue.mjs', 'VALID', '12')]],
+  ['coordinated subjects with their own lines', '`src/queue.mjs:40` handles retries. `start` (line 8) and `stop` (lines 16–18) report the status.',
+    [cite('src/queue.mjs', 'start', '8'), cite('src/queue.mjs', 'stop', '16-18')]],
+  ['soft-wrapped local range', '`src/queue.mjs:40` handles retries. `finish` exits at\nlines 51–53.',
+    [cite('src/queue.mjs', 'finish', '51-53')]],
+  ['next file takes over', '`a.mjs:4` handles input. `read` drops errors. `b.mjs:8` handles output. `write` returns at line 12.',
+    [cite('a.mjs', 'read'), cite('b.mjs', 'write', '12')]],
+  ['no file context', '`refresh` drops errors.', []],
+  ['new paragraph', '`a.mjs:4` handles input.\n\n`refresh` drops errors.', []],
+  ['new list item', '- `a.mjs:4` handles input.\n- `refresh` returns at line 12.', []],
+  ['new section', '`a.mjs:4` handles input.\n## Examples\n`refresh` drops errors.', []],
+  ['unrelated prose', '`a.mjs:4` handles input. Logs mention `refresh` when an unrelated process drops errors.', []],
+  ['a quoted phrase', '`a.mjs:4` handles input. `refresh` prints `drops errors`.', []],
+  ['negated failure', '`a.mjs:4` handles input. `refresh` never drops errors.', []],
+  ['a line belonging to a new sentence', '`a.mjs:4` handles input. `refresh` runs. The error is at line 12.', []],
+  ['incidental value', '`a.mjs:4` handles input. The result is `unknown` (line 12).', []],
+  ['incidental line in the same sentence', '`a.mjs:4` handles input. `read` mentions a separate process that returns at line 12.', []],
+]) {
+  test(`Where passage file context (${label})`, () => {
+    assert.deepEqual(issueRecords(where(passage)), expected);
+  });
+}
+
+test('passage additions retain a separately corroborated opening Summary subject', () => {
+  const body = '## Summary\n`write` loses a record.\n\n## Where\n`a.mjs:4` handles input. `retry` (line 11) reports a failure.';
+  assert.deepEqual(issueRecords(body), [cite('a.mjs', 'write'), cite('a.mjs', 'retry', '11')]);
+});
