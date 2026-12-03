@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { runPrReady } from '../pr-readiness.mjs';
+import { checkPrReadiness, runPrReady } from '../pr-readiness.mjs';
 
 const REPO = 'acme/widgets';
 const HEAD = 'a'.repeat(40);
@@ -388,9 +389,17 @@ function cliFixture(t) {
   return { chatRoot, cli, launch, setPullRequest };
 }
 
+function chatContents(directory) {
+  return readdirSync(directory, { recursive: true }).sort().map((name) => {
+    const file = path.join(directory, name);
+    return [name, statSync(file).isFile() ? readFileSync(file, 'utf8') : null];
+  });
+}
+
 for (const state of ['APPROVED', 'COMMENTED']) {
-  test(`verified finding clearance survives a push and CLI restart for a ${state} review`, (t) => {
-    const { cli, launch, setPullRequest } = cliFixture(t);
+  test(`read-only CLI honors coordinator-verified finding clearance after a push for a ${state} review`, (t) => {
+    const { chatRoot, cli, launch, setPullRequest } = cliFixture(t);
+    const stateDir = path.join(chatRoot, 'state');
     const nextHead = 'c'.repeat(40);
     const finding = review({
       id: 'finding', body: 'Verdict: findings', commit: { oid: OLD_HEAD },
@@ -408,7 +417,9 @@ for (const state of ['APPROVED', 'COMMENTED']) {
         headRefOid: head, commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
         reviews: connection(reviews),
       }));
+      const before = chatContents(chatRoot);
       const result = launch(cli, '123');
+      assert.deepEqual(chatContents(chatRoot), before, 'the CLI must leave the coordination directory unchanged');
       assert.equal(result.status, code, result.stdout + result.stderr);
       assert.match(result.stdout.trim(), expected);
     }
@@ -419,7 +430,29 @@ for (const state of ['APPROVED', 'COMMENTED']) {
     check(nextHead, [finding, clearance, freshReview], 1, /review findings from reviewer/);
     // Use a different review ID for the clearance actually observed on H2.
     const verified = { ...clearance, id: 'verified' };
+    if (state === 'APPROVED') {
+      // A regular file here forces ENOTDIR on every platform, including elevated Windows runs.
+      writeFileSync(stateDir, 'coordinator storage is unavailable');
+      check(HEAD, [finding, verified], 0, /^READY /);
+      check(nextHead, [finding, verified, freshReview], 1, /review findings from reviewer/);
+      rmSync(stateDir);
+    }
     check(HEAD, [finding, verified], 0, /^READY /);
+    check(nextHead, [finding, verified, freshReview], 1, /review findings from reviewer/);
+    const identity = [REPO, '123', 'reviewer', finding.id, Date.parse(finding.submittedAt),
+      verified.id, HEAD, state, Date.parse(verified.submittedAt)];
+    const id = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+    if (state === 'APPROVED') {
+      mkdirSync(stateDir);
+      const checkpoint = path.join(stateDir, 'coordinator-tick.json');
+      writeFileSync(checkpoint, '{');
+      check(nextHead, [finding, verified, freshReview], 1, /review findings from reviewer/);
+      writeFileSync(checkpoint, JSON.stringify({ reviewClearances: [id] }));
+    } else {
+      const legacy = path.join(stateDir, 'review-clearances');
+      mkdirSync(legacy, { recursive: true });
+      writeFileSync(path.join(legacy, id), '');
+    }
     check(nextHead, [finding, verified], 1, / - no real review on current head$/);
     check(nextHead, [finding, verified, freshReview], 0, /^READY .*realReviews=1/);
 
@@ -429,6 +462,24 @@ for (const state of ['APPROVED', 'COMMENTED']) {
     check(nextHead, [finding, freshReview], 1, /review findings from reviewer/);
   });
 }
+
+test('readiness returns clearance observations without reading historical proof when a current clearance exists', async (t) => {
+  const chatRoot = temporaryChat(t);
+  const finding = review({ id: 'finding', body: 'Verdict: findings', url: 'https://github.com/acme/widgets/pull/123#pullrequestreview-1' });
+  const stale = review({ id: 'stale', state: 'APPROVED', commit: { oid: OLD_HEAD }, submittedAt: '2026-01-01T00:01:00Z' });
+  const current = review({ id: 'current', state: 'APPROVED', submittedAt: '2026-01-01T00:02:00Z' });
+  const pr = pullRequest({ reviews: connection([finding, stale, current]), reviewThreads: connection([thread({ isResolved: false })]) });
+  const before = chatContents(chatRoot);
+  const result = await checkPrReadiness(REPO, '123', {
+    chatRoot, dependencies: { byPr: new Map() }, request: () => response(pr),
+    hasReviewClearance: () => assert.fail('current-head clearance must take precedence over reading historical proof'),
+  });
+  assert.match(result.line, /1 unresolved review thread/);
+  assert.deepEqual(result.findings, []);
+  assert.deepEqual(chatContents(chatRoot), before);
+  assert.equal(result.reviewClearances.length, 1);
+  assert.match(result.reviewClearances[0], /^[a-f0-9]{64}$/);
+});
 
 test('the CLI exits 0, 1 or 2 and reads config.env when the repo is omitted', (t) => {
   const { cli, launch } = cliFixture(t);

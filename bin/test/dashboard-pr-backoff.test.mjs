@@ -11,6 +11,7 @@ import { ciBlocker } from '../pr-ci.mjs';
 const harness = String.raw`
 import cp from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
 import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
@@ -28,6 +29,19 @@ const minute = 60000;
 let now = Math.floor(Date.now() / 1000) * 1000;
 Date.now = () => now;
 let limit = process.env.TEST_RATE_LIMIT_FROM;
+const statusDir = path.join(process.env.CHAT_DIR, 'status');
+let unreadable = null;
+const ownershipWarnings = [];
+if (limit === 'ownership-reads') {
+  console.warn = (...args) => ownershipWarnings.push(args.join(' '));
+  for (const method of ['readFile', 'readdir']) {
+    const read = fs[method];
+    fs[method] = async (target, ...args) => {
+      if (target === unreadable) throw Object.assign(new Error('EIO reading ' + target), { code: 'EIO' });
+      return read(target, ...args);
+    };
+  }
+}
 const calls = [];
 const checks = new Map();
 const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors', 'ci-enrichment-404'].includes(limit);
@@ -60,7 +74,7 @@ cp.execFile = (cmd, args, opts, cb) => {
   };
   if (endpoint.includes('state=open') || endpoint === 'graphql') {
     calls.push('open');
-    const nodes = limit === 'publication-ci' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number }))
+    const nodes = ['publication-ci', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number }))
       : limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
       : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
@@ -198,9 +212,49 @@ if (limit === 'inflight-ci') {
   const beforeStatus = await readChecks();
   await finish('status');
   result = { before, beforeRuns, whilePageOpen, beforeStatus, after: await readChecks() };
+} else if (limit === 'ownership-lists' || limit === 'ownership-reads') {
+  function claims(slug, value) {
+    writeFileSync(path.join(statusDir, slug + '.md'), '# ' + slug + '\nPRs: ' + value + '\n');
+  }
+  async function snapshot() {
+    now += 3000;
+    const prs = await readBoard();
+    const owners = prs.items.sort((a, b) => a.number - b.number).map((pr) => pr.owner);
+    return { owners, incomplete: prs.ownershipIncomplete };
+  }
+  if (limit === 'ownership-lists') {
+    claims('alice', '#1 (open), #2 and #3');
+    await startup('open');
+    const unique = await snapshot();
+    claims('bob', '#2, and test/repo#3');
+    const competing = await snapshot();
+    result = { unique, competing, publication: (await readPublication(3))?.owner };
+  } else {
+    claims('alice', '#1');
+    claims('bob', '#2');
+    unreadable = statusDir;
+    await startup('open');
+    const coldDirectory = await snapshot();
+    const unavailable = [await readPublication(1)];
+    unreadable = path.join(statusDir, 'bob.md');
+    const coldFile = await snapshot();
+    unavailable.push(await readPublication(1));
+    unreadable = null;
+    const warm = await snapshot();
+    claims('alice', '#1 #3');
+    claims('bob', '#1 #2');
+    unreadable = path.join(statusDir, 'bob.md');
+    const warmFile = await snapshot();
+    unavailable.push(await readPublication(1));
+    unreadable = statusDir;
+    const warmDirectory = await snapshot();
+    unavailable.push(await readPublication(1));
+    unreadable = null;
+    const recovered = await snapshot();
+    result = { coldDirectory, coldFile, warm, warmFile, warmDirectory, recovered, unavailable, warnings: ownershipWarnings };
+  }
 } else if (limit === 'publication-owner') {
   const status = path.join(process.env.CHAT_DIR, 'status');
-  mkdirSync(status);
   function writeStatus(owner, fields) {
     writeFileSync(path.join(status, owner + '.md'), '# ' + owner + '\n' + fields + '\n');
   }
@@ -307,7 +361,7 @@ function runScenario(t, source) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const chat = path.join(root, 'chat');
   const repo = path.join(root, 'repo');
-  mkdirSync(chat);
+  mkdirSync(path.join(chat, 'status'), { recursive: true });
   const nudgeBin = path.join(chat, 'bin');
   if (source === 'cached') {
     mkdirSync(nudgeBin);
@@ -397,6 +451,27 @@ test('a cached board response exposes the current backoff when it starts and exp
   assert.deepEqual(flags, { before: false, after: true, nearEnd: true, expired: false });
   assert.deepEqual(calls, ['merged']);
   assert.match(nudgeOutput.join('\n'), /skipping during GitHub rate-limit backoff/);
+});
+
+test('explicit PRs lists count unique and competing claims after a comma or conjunction', (t) => {
+  const { unique, competing, publication } = runScenario(t, 'ownership-lists');
+  assert.deepEqual(unique.owners, ['alice', 'alice', 'alice']);
+  assert.deepEqual(competing.owners, ['alice', null, null]);
+  assert.equal(publication, null);
+});
+
+test('incomplete ownership scans retain readable and cached claims and withhold publication', (t) => {
+  const { coldDirectory, coldFile, warm, warmFile, warmDirectory, recovered, unavailable, warnings } = runScenario(t, 'ownership-reads');
+  assert.deepEqual(coldFile.owners, ['alice', null, null], 'a first-scan file EIO must not erase healthy sessions');
+  assert.deepEqual(coldDirectory, { owners: [null, null, null], incomplete: true });
+  assert.equal(coldFile.incomplete, true);
+  assert.deepEqual(warm, { owners: ['alice', 'bob', null], incomplete: false });
+  assert.deepEqual(warmFile, { owners: ['alice', 'bob', 'alice'], incomplete: true });
+  assert.deepEqual(warmDirectory, warmFile, 'a directory EIO cannot discard prior claims');
+  assert.deepEqual(unavailable, [null, null, null, null], 'an unreadable session could introduce a competing claim');
+  assert.deepEqual(recovered, { owners: [null, 'bob', 'alice'], incomplete: false });
+  assert.ok(warnings.some((line) => line.includes('bob.md') && line.includes('EIO')), warnings.join('\n'));
+  assert.ok(warnings.some((line) => line.includes('status') && !line.includes('bob.md') && line.includes('EIO')), warnings.join('\n'));
 });
 
 test('publication uses the unique explicit PRs claimant and that owner’s landing hold while the board is cached', (t) => {

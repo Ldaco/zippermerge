@@ -367,6 +367,89 @@ function replayPullRequest({ findings = false, ...overrides } = {}) {
   return { body: { data: { repository: { pullRequest } } } };
 }
 
+for (const lookup of ['PR', 'review page', 'dependency']) {
+  test(`authentication failure on a ${lookup} lookup alerts once, fails each pass and still checks other PRs`, (t) => {
+    const { root, posts, replay } = scratchBoard(t);
+    const board = replayBoard([{ number: 123, owner: 'alpha' }, { number: 124, owner: 'zeta' }]);
+    const healthy = { 'example/repo#123': replayPullRequest(), 'example/repo#124': replayPullRequest() };
+    assert.equal(replay({ board, github: healthy }).status, 0);
+    assert.match(posts().join('\n'), /@alpha READY/);
+    const github = { ...healthy, 'example/repo#124': replayPullRequest({ mergeStateStatus: 'DIRTY' }) };
+    if (lookup === 'review page') {
+      github['example/repo#123'] = replayPullRequest({ reviews: { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'page' } } });
+      github['example/repo#123:page'] = { status: 401 };
+    } else if (lookup === 'dependency') {
+      writeFileSync(path.join(root, 'deps.json'), JSON.stringify({ 'example/repo#123': ['example/dep#1'] }));
+      github['example/dep#1'] = { status: 401 };
+    } else github['example/repo#123'] = { status: 401 };
+    const alerts = () => posts().filter((post) => /kind: alert/.test(post));
+    for (let i = 0; i < 2; i++) {
+      const result = replay({ board, github });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /authenticat.*401|401.*authenticat/i);
+      assert.equal(alerts().length, 1);
+      assert.match(alerts()[0], /authenticat.*401|401.*authenticat/i);
+    }
+    assert.match(posts().join('\n'), /@zeta NOT READY .*DIRTY/);
+    writeFileSync(path.join(root, 'deps.json'), '{}');
+    assert.equal(replay({ board, github: healthy }).status, 0);
+    github['example/repo#123'] = { status: 401 };
+    assert.equal(replay({ board, github }).status, 1);
+    assert.equal(alerts().length, 2, 'a new incident after recovery must alert again');
+  });
+}
+
+test('an unverified PR lookup failure is visible to the scheduler and preserves the last verdict', (t) => {
+  const { posts, replay } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+  assert.equal(replay(input).status, 0);
+  const failed = replay({ board: input.board, github: { 'example/repo#123': { status: 503 } } });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /example\/repo#123.*503/);
+  assert.equal(replay(input).status, 0);
+  assert.equal(posts().filter((line) => line.includes('@agent READY')).length, 1);
+});
+
+for (const cachedOwner of [null, 'alpha']) {
+  test(`incomplete ownership preserves history across a restart with cached owner ${cachedOwner}`, (t) => {
+    const { root, posts, replay } = scratchBoard(t);
+    const input = { board: replayBoard([{ number: 123, owner: 'alpha' }]), github: { 'example/repo#123': replayPullRequest({ findings: true }) } };
+    assert.equal(replay(input).status, 0);
+    const initial = posts();
+    assert.equal(initial.length, 2);
+    const board = replayBoard([{ number: 123, owner: cachedOwner }], { ownershipIncomplete: true });
+    const incomplete = replay({ board });
+    assert.match(incomplete.stderr, /ownership|assignment/i);
+    assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8').trim(), 'example/repo#123');
+    assert.equal(replay(input).status, 0);
+    assert.deepEqual(posts(), initial);
+    assert.equal(replay({ board: replayBoard([]) }).status, 0);
+    assert.equal(replay(input).status, 0);
+    assert.equal(posts().length, 4, 'a complete scan that removes the claim must retire its history');
+  });
+}
+
+test('the tick checkpoints verified clearance for later heads without writing legacy markers', (t) => {
+  const { root, posts, replay } = scratchBoard(t);
+  const h1 = '1'.repeat(40), h2 = '2'.repeat(40), h3 = '3'.repeat(40);
+  const finding = { id: 'finding', state: 'COMMENTED', body: 'Verdict: findings', url: reviewLink, author: { login: 'reviewer' },
+    commit: { oid: h1 }, submittedAt: '2026-01-01T00:00:00Z' };
+  const clearance = { ...finding, id: 'clearance', state: 'APPROVED', body: 'Fixed.', commit: { oid: h2 }, submittedAt: '2026-01-02T00:00:00Z' };
+  const approval = { ...clearance, id: 'approval', author: { login: 'another-reviewer' }, commit: { oid: h3 }, submittedAt: '2026-01-03T00:00:00Z' };
+  for (const [head, history, expected] of [[h1, [finding], 'NOT READY'], [h2, [finding, clearance], 'READY'], [h3, [finding, clearance, approval], 'READY']]) {
+    const board = replayBoard([{ number: 123, owner: 'alpha', sha: head }]);
+    const reply = replayPullRequest({ headRefOid: head, commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
+      reviews: { nodes: history, pageInfo: { hasNextPage: false } } });
+    assert.equal(replay({ board, github: { 'example/repo#123': reply } }).status, 0);
+    assert.ok(posts().some((post) => post.includes('@alpha ' + expected) && post.includes(head.slice(0, 7))));
+    if (head !== h1) {
+      const state = JSON.parse(readFileSync(path.join(root, 'state', 'coordinator-tick.json'), 'utf8'));
+      assert.equal(state.reviewClearances?.length, 1);
+      assert.ok(!readdirSync(path.join(root, 'state')).includes('review-clearances'));
+    }
+  }
+});
+
 test('replay: an unassigned PR check-runs 404 leaves refreshed ownership usable', (t) => {
   const { replay, posts, root } = scratchBoard(t);
   const board = replayBoard([
