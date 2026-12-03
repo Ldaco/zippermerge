@@ -210,7 +210,8 @@ for (const [label, report] of [
 for (const [label, summary, where, marker, matches] of [
   ['direct failure', '`tasks/run.sh queue` crashes.', '', '', true],
   ['running command', 'Running `sh ./tasks/run.sh queue` hangs.', '', '', true],
-  ['different affected file', '`tasks/run.sh queue` fails.', '`docs/setup.md:5`', '', false],
+  ['different affected file by line', '`tasks/run.sh queue` fails.', '`other.sh:5`', '', false],
+  ['different affected file by symbol', '`tasks/run.sh queue` fails.', '`other.sh:drain`', '', false],
   ['setup alone', '`tasks/run.sh queue` populates the queue.', '', '', false],
   ['failure of another subject', '`tasks/run.sh queue` succeeds but the consumer crashes.', '`tasks/run.sh:5`', '', false],
   ['other symbol in the same file', '`tasks/run.sh queue` prints entries.', '`drain` in `tasks/run.sh:5`', '', false],
@@ -267,6 +268,26 @@ test('adds other files to a fingerprinted report through line-backed locations',
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (secondary.sh:check)');
 });
+
+for (const [citation, matches] of [
+  ['`notify` at `lib/check.mjs:12-15`', true],
+  ['`notify` at `lib/check.mjs` lines 12–15', true],
+  ['`./lib/check.mjs#L12-L15` (`notify`)', true],
+  ['`lib/check.mjs` near line 12 (`notify`)', true],
+  ['`lib/check.mjs:notify` lines 12-15', true],
+  ['`notify` at `lib/check.mjs`', false],
+  ['`lib/check.mjs:notify`', false],
+  ['`notify` at `lib/check.mjs`. See lines 12-15.', false],
+  ['`notify` at `lib/check.mjs`\nlines 12-15', false],
+]) {
+  test(`line evidence for a fingerprinted secondary location: ${citation}`, (t) => {
+    const body = `## Where\n${citation}\n\n<!-- zm-fp: entry.sh:run:old -->`;
+    const { run, posts } = fixture(t, [[issue(1, '', { body }), issue(2, 'lib/check.mjs:notify:drop')]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(posts(), matches ? [{ number: 2, body: 'possible duplicate of #1' }] : []);
+  });
+}
 
 test('retains both the fingerprint and the explicit Summary command from #119', (t) => {
   const { run } = fixture(t, [[
