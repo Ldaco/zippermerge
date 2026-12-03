@@ -33,6 +33,7 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
   if (process.env.ZM_TEST_SCENARIO === 'prior-readiness') {
     globalThis.fetch = async () => ({ json: async () => ({ prs: { items: priorPrs.map((number) => ({
       number, owner: priorOwners[number], sha: priorHead(number), updatedAt: priorRevision(number), baseRef: priorBase(number), draft: false,
+      inventoryObservedAt: Date.now(),
       checks: { conclusion: ciPrs.has(number) ? 'success' : 'none' },
     })) } }) });
   }

@@ -84,13 +84,16 @@ function scratchBoard(t) {
           const prs = await Promise.all(publication.split(',').map(async (number) => {
             const pr = items.find((item) => String(item.number) === number);
             const hold = pr && await readLandingHold(path.join(root, 'state', 'pr-holds.json'), pr).catch(() => null);
-            return pr ? { ...pr, hold } : null;
+            return pr ? { inventoryObservedAt: Date.now(), ...pr, hold } : null;
           }));
           if (replay.holdsAfterSnapshot !== undefined) {
             mkdirSync(path.join(root, 'state'), { recursive: true });
             writeFileSync(path.join(root, 'state', 'pr-holds.json'), replay.holdsAfterSnapshot);
           }
-          return Response.json({ pr: prs[0], prs });
+          for (const [file, contents] of Object.entries(replay.afterSnapshotFiles || {})) {
+            writeFileSync(path.join(root, file), contents);
+          }
+          return Response.json({ inventoryStatus: 200, rateLimitUntil: 0, pr: prs[0], prs, ...replay.publicationMeta });
         }
         return Response.json({ ...replay.board, prs: { ...prs, items } }, { headers: replay.headers });
       }
@@ -104,7 +107,8 @@ function scratchBoard(t) {
         number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false,
         sha: 'a'.repeat(40), baseRef: 'main', updatedAt: ${JSON.stringify(reviewUpdatedAt)}, checks: ${JSON.stringify(successfulChecks)},
       };
-      if (publication) return Response.json({ pr: { ...pr, hold: '' } });
+      if (publication) return Response.json({ inventoryStatus: 200, rateLimitUntil: 0,
+        prs: [{ ...pr, inventoryObservedAt: Date.now(), hold: '' }] });
       return Response.json({ meta: { stale: mode === 'stale-owner' }, prs: {
         fetchedAt: new Date().toISOString(), rateLimited: mode === 'board-backoff',
         items: [pr],
@@ -232,7 +236,26 @@ function scratchBoard(t) {
       throw error;
     }
   }
+  const fixtureClaims = new Set();
+  function writeClaims(items) {
+    const status = path.join(root, 'status');
+    mkdirSync(status, { recursive: true });
+    const claims = new Map();
+    for (const { owner, number } of items) {
+      if (!owner) continue;
+      if (!claims.has(owner)) claims.set(owner, []);
+      claims.get(owner).push('example/repo#' + number);
+    }
+    for (const owner of fixtureClaims) if (!claims.has(owner)) rmSync(path.join(status, owner + '.md'), { force: true });
+    fixtureClaims.clear();
+    for (const [owner, refs] of claims) {
+      writeFileSync(path.join(status, owner + '.md'), '# ' + owner + '\nPRs: ' + refs.join(', ') + '\n');
+      fixtureClaims.add(owner);
+    }
+  }
   function run(mode = '', env = {}, requireCi = true) {
+    const input = JSON.parse(env.TEST_COORDINATOR_REPLAY || 'null');
+    writeClaims(input?.board?.prs?.items ?? [{ number: 123, owner: 'agent' }]);
     const args = requireCi ? [tick, 'coordinator', '--require-ci'] : [tick, 'coordinator'];
     const result = spawnSync(process.execPath, args, {
       cwd: root, timeout: 20000, encoding: 'utf8', windowsHide: true,
@@ -254,6 +277,7 @@ function scratchBoard(t) {
   }
   const replay = (input, requireCi) => run('', { TEST_COORDINATOR_REPLAY: JSON.stringify(input) }, requireCi);
   function runChat(args, input, stdin) {
+    if (input?.board?.prs?.items) writeClaims(input.board.prs.items);
     const result = spawnSync('bash', [chatScript, ...args], {
       cwd: root, encoding: 'utf8', windowsHide: true, input: stdin,
       env: {
@@ -272,7 +296,13 @@ function scratchBoard(t) {
     assert.equal(result.status, 0, result.stderr);
     return result.stdout;
   }
-  return { root, drainer, ok, run, posts, replay, chat, runChat };
+  function appendPending(delivery, input, candidate, destination, id = delivery.id) {
+    return spawnSync(process.execPath, [fileURLToPath(new URL('../coordinator-publication.mjs', import.meta.url)),
+      '123', id, candidate, destination], { cwd: root, encoding: 'utf8', windowsHide: true,
+      env: { ...process.env, CHAT_DIR: root, ZM_PR_REPO: 'example/repo', BOARD_URL: 'http://127.0.0.1:4747/api/board',
+        TEST_COORDINATOR_REPLAY: JSON.stringify(input), NODE_OPTIONS: nodeOptions } });
+  }
+  return { root, drainer, ok, run, posts, replay, chat, runChat, appendPending };
 }
 
 test('independent coordinator runs forward changed readiness and review blockers to the board', (t) => {
@@ -497,6 +527,50 @@ test('final review proof rejects a paused READY after its review revision change
   assert.match(posts().join('\n'), /NOT READY .*CHANGES_REQUESTED/);
 });
 
+for (const mixedCi of [false, true]) {
+  test(`negative verdict review proof rejects a delayed ${mixedCi ? 'review and CI' : 'review-only'} blocker after approval`, (t) => {
+    const { root, replay, runChat, posts } = scratchBoard(t);
+    const key = 'example/repo#123';
+    const ci = mixedCi ? { commits: { nodes: [{ commit: { oid: replayHead, statusCheckRollup: { state: 'FAILURE' } } }] } } : {};
+    const checks = mixedCi ? summarizeCi([failedRun], 'none') : successfulChecks;
+    const board = (updatedAt) => replayBoard([{ number: 123, owner: 'agent', checks, updatedAt }]);
+    const input = { board: board(reviewUpdatedAt), github: { [key]: replayPullRequest({ findings: true, ...ci }) }, now: replayNow };
+    const paused = replay({ ...input, interruptBeforeKey: '123' });
+    assert.equal(paused.status, 72, paused.stderr);
+    const post = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+    const updatedAt = '2026-12-01T21:00:01Z';
+    const next = { board: board(updatedAt), github: { [key]: replayPullRequest({ updatedAt, ...ci }) }, now: replayNow + 1000 };
+    for (const current of [next, { ...input, now: replayNow + 60000 }]) {
+      const delayed = runChat(post, current);
+      assert.equal(delayed.status, 75, delayed.stderr);
+      assert.deepEqual(posts(), []);
+    }
+    const recovered = replay(next);
+    assert.equal(recovered.status, 0, recovered.stderr);
+    assert.match(posts().join('\n'), mixedCi ? /@agent NOT READY .*CI FAILURE/ : /@agent READY/);
+    assert.doesNotMatch(posts().join('\n'), /review findings from reviewer|no real review/i);
+  });
+}
+
+test('negative verdict review proof rechecks cleared findings, changes requested and paginated threads', (t) => {
+  const { replay, posts } = scratchBoard(t);
+  const rows = [123, 124, 125, 126].map((number) => ({ number, owner: 'agent' }));
+  const first = replayPullRequest({ findings: true });
+  const changeRequest = replayPullRequest({ reviewDecision: 'CHANGES_REQUESTED' });
+  const pagination = replayPullRequest({ reviewThreads: { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'threads' } } });
+  const threadPage = (isResolved) => replayPullRequest({ reviewThreads: { nodes: [{ id: 'thread', isResolved }], pageInfo: { hasNextPage: false } } });
+  const github = {
+    'example/repo#123': [first, replayPullRequest()],
+    'example/repo#124': [changeRequest, replayPullRequest()],
+    'example/repo#125': pagination, 'example/repo#125:threads': [threadPage(false), threadPage(true)],
+    'example/repo#126': [first, { status: 503 }],
+  };
+  const result = replay({ board: replayBoard(rows), github, now: replayNow });
+  assert.doesNotMatch(posts().join('\n'), /NOT READY|Review findings|unresolved review thread/i);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /example\/repo#126.*503/);
+});
+
 for (const change of ['change request', 'findings', 'reopened thread on page two', 'unreadable review page', 'different green review', 'missing revision']) {
   test(`final review proof withholds READY for ${change}`, (t) => {
     const { replay, posts } = scratchBoard(t);
@@ -645,6 +719,63 @@ for (const cachedOwner of [null, 'alpha']) {
   });
 }
 
+test('the append snapshot validates every publication input after READY was evaluated', (t) => {
+  const { root, replay, appendPending } = scratchBoard(t);
+  const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() }, now: replayNow };
+  assert.equal(replay({ ...input, interruptBeforeAppend: true }).status, 72);
+  const checkpoint = path.join(root, 'state', 'coordinator-tick.json');
+  const saved = readFileSync(checkpoint, 'utf8');
+  const state = JSON.parse(saved);
+  const delivery = state.deliveries['123'];
+  const candidate = path.join(root, 'prepared.md');
+  const destination = path.join(root, 'published.md');
+  writeFileSync(candidate, `from: ${delivery.slug}\nkind: ${delivery.kind}\nat: 2026-12-01T21:00:00Z\n\n${delivery.text}\n`);
+  const claim = '# agent\nPRs: #123\n';
+  const rows = [
+    ['unchanged', {}, 0],
+    ['dashboard owner', { row: { owner: 'bob' } }],
+    ['local handoff after response', { files: { 'status/agent.md': '', 'status/bob.md': claim } }],
+    ['new competing claimant', { files: { 'status/bob.md': claim } }],
+    ['withdrawn claim', { files: { 'status/agent.md': '' } }],
+    ['ownership unavailable', { readFault: 'agent.md' }],
+    ['landing hold', { files: { 'state/pr-holds.json': '{"byNumber":{"123":"freeze"}}' } }],
+    ['hold read unavailable', { readFault: 'pr-holds.json' }],
+    ['PR identity', { row: { number: 124 } }],
+    ['head SHA', { row: { sha: 'b'.repeat(40) } }],
+    ['base branch', { row: { baseRef: 'release' } }],
+    ['draft', { row: { draft: true } }],
+    ['review revision', { row: { updatedAt: new Date(replayNow).toISOString() } }],
+    ['review proof lifetime', { now: replayNow + 60000 }],
+    ['failed runs', { row: { checks: summarizeCi([{ status: 'completed', conclusion: 'failure' }]) } }],
+    ['pending status', { row: { checks: summarizeCi([successfulRun], 'pending') } }],
+    ['missing CI', { row: { checks: null } }],
+    ['new dependency', { files: { 'deps.json': '{"example/repo#123":["example/dep#9"]}' } }],
+    ['unreadable dependency', { readFault: 'deps.json' }],
+    ['expired inventory', { row: { inventoryObservedAt: replayNow - 300000 } }],
+    ['future inventory', { row: { inventoryObservedAt: replayNow + 1 } }],
+    ['unknown inventory freshness', { row: { inventoryObservedAt: null } }],
+    ['inventory authentication', { publicationMeta: { inventoryStatus: 401 } }],
+    ['unknown inventory status', { publicationMeta: { inventoryStatus: null } }],
+    ['dashboard backoff', { publicationMeta: { rateLimitUntil: replayNow + 60000 } }],
+    ['unknown deadline', { publicationMeta: { rateLimitUntil: null } }],
+    ['coordinator backoff', { files: { 'state/coordinator-tick.json': JSON.stringify({ ...state, rateLimitUntil: replayNow + 60000 }) } }],
+    ['replaced delivery', { files: { 'state/coordinator-tick.json': JSON.stringify({ ...state, deliveries: {} }) } }],
+    ['unrelated claim', { files: { 'status/bob.md': '# bob\nPRs: #124\n' } }, 0],
+  ];
+  const differences = [];
+  for (const [label, { row, files, ...changes }, expected = 75] of rows) {
+    writeFileSync(checkpoint, saved);
+    writeFileSync(path.join(root, 'status', 'agent.md'), claim);
+    for (const file of ['deps.json', 'state/pr-holds.json', 'status/bob.md', 'published.md']) rmSync(path.join(root, file), { force: true });
+    const context = { ...input, ...changes, afterSnapshotFiles: files, board: replayBoard([{ number: 123, owner: 'agent', ...row }]) };
+    const result = appendPending(delivery, context, candidate, destination);
+    assert.ifError(result.error);
+    const appended = readdirSync(root).includes('published.md');
+    if (result.status !== expected || appended !== (expected === 0)) differences.push({ label, status: result.status, appended });
+  }
+  assert.deepEqual(differences, []);
+});
+
 test('the publication snapshot defers an uncertain claim even when a cached slug still matches', (t) => {
   const { root, replay, runChat, posts } = scratchBoard(t);
   const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
@@ -683,6 +814,19 @@ test('a grouped owner nudge checks every row at the board append', (t) => {
   const confirmed = runChat(args, { board }, JSON.stringify(rows));
   assert.equal(confirmed.status, 0, confirmed.stderr);
   assert.equal(posts().length, 1);
+});
+
+test('a typed inventory 401 produces one scheduler alert across failing ticks', (t) => {
+  const { root, posts, replay } = scratchBoard(t);
+  const board = replayBoard(undefined, { inventoryStatus: 401, inventoryError: 'Requires authentication' });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = replay({ board });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /authentication failed.*401/i);
+  }
+  assert.throws(() => readFileSync(path.join(root, 'gh-calls')), { code: 'ENOENT' });
+  assert.equal(posts().length, 1);
+  assert.match(posts()[0], /kind: alert[\s\S]*GitHub authentication failed/);
 });
 
 test('authentication errors reported by the dashboard and direct lookup share one incident', (t) => {
@@ -755,10 +899,11 @@ for (const cachedOwner of [null, 'alpha']) {
     assert.equal(replay(input).status, 0);
     const initial = posts();
     assert.equal(initial.length, 2);
+    const calls = readFileSync(path.join(root, 'gh-calls'), 'utf8');
     const board = replayBoard([{ number: 123, owner: cachedOwner }], { ownershipIncomplete: true });
     const incomplete = replay({ board });
     assert.match(incomplete.stderr, /ownership|assignment/i);
-    assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8').trim(), 'example/repo#123');
+    assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), calls);
     assert.equal(replay(input).status, 0);
     assert.deepEqual(posts(), initial);
     assert.equal(replay({ board: replayBoard([]) }).status, 0);
@@ -796,7 +941,7 @@ test('replay: an unassigned PR check-runs 404 leaves refreshed ownership usable'
   const result = replay({ board, github: { 'example/repo#123': replayPullRequest({ findings: true }) } });
   assert.equal(result.status, 0, result.stderr);
   assert.ok(posts().some((post) => post.includes(`@agent Review findings from reviewer on example/repo#123 ${reviewLink}`)));
-  assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), 'example/repo#123\n');
+  assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), 'example/repo#123\n'.repeat(2));
 });
 
 test('replay: inventory errors still withhold notices for retained rows', (t) => {
@@ -837,7 +982,7 @@ for (const [name, deps, reason] of [
     assert.match(notices, /@agent NOT READY example\/repo#123/);
     assert.match(notices, reason);
     assert.ok(notices.includes(`@agent Review findings from reviewer on example/repo#123 ${reviewLink}`));
-    assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), 'example/repo#123\n');
+    assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), 'example/repo#123\n'.repeat(2));
   });
 }
 

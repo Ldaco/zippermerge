@@ -29,7 +29,8 @@ const mode = process.env.MOCK_GRAPH;
 if (mode === 'deadline-limit' || mode === 'early-limit') Date.now = () => 1700000000000;
 const midRun = mode === 'mid-run-limit';
 const ownership = mode === 'ownership' ? JSON.parse(process.env.MOCK_NEXT_GRAPH) : null;
-const item = { number: 7, sha: 'board-head', updatedAt: '2026-01-01T00:00:00Z', baseRef: 'main', draft: false, hold: '',
+if (ownership?.now) Date.now = () => ownership.now;
+const item = { number: 7, sha: 'board-head', inventoryObservedAt: Date.now(), updatedAt: '2026-01-01T00:00:00Z', baseRef: 'main', draft: false, hold: '',
   checks: { conclusion: 'success', checkRuns: 'success', commitStatus: 'none', total: 1 } };
 const items = ownership ? (Array.isArray(ownership.board) ? ownership.board : [ownership.board]).map((row) => ({ ...item, ...row }))
   : mode.endsWith('-limit')
@@ -51,9 +52,9 @@ globalThis.fetch = async (url) => ({
         ...items.find((pr) => pr.number === number), ...(Array.isArray(live) ? live[i] : live),
       }));
       console.log('mock publication ' + attempt + ' for ' + numbers.join(','));
-      return prs.length === 1 ? { pr: prs[0], prs } : { prs };
+      return { inventoryStatus: 200, rateLimitUntil: 0, prs, ...(prs.length === 1 && { pr: prs[0] }) };
     }
-    return { prs: { rateLimited: mode === 'backoff', ownershipIncomplete: ownership?.incomplete, items } };
+    return { prs: { rateLimited: mode === 'backoff', ownershipIncomplete: ownership?.incomplete, inventoryError: ownership?.inventoryError, items } };
   },
 });
 let postAttempts = 0;
@@ -174,6 +175,8 @@ function fixture(t, separateCode = false) {
   const install = separateCode ? path.join(root, 'installation') : chat;
   const bin = path.join(install, 'bin');
   mkdirSync(stateDir, { recursive: true });
+  mkdirSync(path.join(chat, 'status'));
+  writeFileSync(path.join(chat, 'status', 'alice.md'), '# alice\nPRs: test/repo#7, test/repo#8\n');
   mkdirSync(bin, { recursive: true });
   for (const file of ['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'config.mjs',
     'coordinator-publication.mjs', 'publish-log-record.mjs', 'pr-readiness.mjs', 'pr-assignment.mjs']) {
@@ -377,6 +380,23 @@ test('nudge withholds readiness and posting when landing hold rules are malforme
   assert.equal(readState().rows[0].ready, false);
   assert.match(readState().rows[0].blockers.join(' '), /holds unknown/i);
   assert.doesNotMatch(stdout, /mock owner note/);
+});
+
+test('nudge cached READY withholds failed inventory and expired PR observations', (t) => {
+  const { run, readState } = fixture(t);
+  const now = Date.parse('2026-05-01T12:00:00Z');
+  const board = [7, 8].map((number) => ({ number, owner: 'alice' }));
+  const poll = (scenario) => {
+    run('ownership', JSON.stringify({ now, ...scenario }), 'board-head', 'main');
+    return readState().rows;
+  };
+  const retained = poll({ board, inventoryError: 'HTTP 502' });
+  assert.deepEqual(retained.map((r) => r.ready), [false, false]);
+  for (const row of retained) assert.match(row.blockers.join(' '), /inventory.*(unavailable|unverified|stale)/i);
+  const mixed = poll({ board: [{ ...board[0], inventoryObservedAt: now - 5 * 60000 }, board[1]] });
+  assert.deepEqual(mixed.map((r) => r.ready), [false, true]);
+  assert.match(mixed[0].blockers.join(' '), /inventory.*(unavailable|unverified|stale)/i);
+  assert.deepEqual(poll({ board }).map((r) => r.ready), [true, true]);
 });
 
 test('nudge reads holds and posts from an installation separate from the configured coordination folder', (t) => {

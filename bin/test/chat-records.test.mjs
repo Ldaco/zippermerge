@@ -454,6 +454,8 @@ test('a failed keyed link cleans its prepared record and preserves unrelated fil
 
 function unsupportedLinks(t, sender, fault = 'ENOTSUP') {
   const { chat } = scratchBoard(t);
+  mkdirSync(path.join(chat, 'status'), { recursive: true });
+  writeFileSync(path.join(chat, 'status', 'reader.md'), '# reader\nPRs: example/repo#7\n');
   const log = path.join(chat, 'log');
   const id = '71';
   const slug = sender === 'nudge' ? 'chat' : 'writer';
@@ -475,7 +477,10 @@ function unsupportedLinks(t, sender, fault = 'ENOTSUP') {
     import { syncBuiltinESMExports } from 'node:module';
     import path from 'node:path';
     const live = JSON.parse(process.env.TEST_LIVE_PR);
-    globalThis.fetch = async () => Response.json({ pr: live, prs: [live] });
+    globalThis.fetch = async () => {
+      const pr = { ...live, inventoryObservedAt: Date.now() };
+      return Response.json({ inventoryStatus: 200, rateLimitUntil: 0, pr, prs: [pr] });
+    };
     const fault = process.env.TEST_LINK_FAULT;
     let target;
     const stat = fs.stat;
@@ -503,7 +508,7 @@ function unsupportedLinks(t, sender, fault = 'ENOTSUP') {
   const args = [script, 'post', slug, 'note', body, '--delivery-id', id];
   if (sender === 'coordinator') args.push('--coordinator-key', 'queue');
   if (sender === 'nudge') args.push('--nudge');
-  const env = { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human',
+  const env = { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_PR_REPO: 'example/repo', ZM_HUMAN: 'human',
     TEST_LIVE_PR: JSON.stringify(live), NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(mock).href}`.trim() };
   const post = (injected = fault) => {
     const child = promisify(execFile)('bash', args, { env: { ...env, TEST_LINK_FAULT: injected }, windowsHide: true, timeout: 20000 });

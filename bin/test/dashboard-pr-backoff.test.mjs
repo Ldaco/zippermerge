@@ -31,6 +31,12 @@ Date.now = () => now;
 let limit = process.env.TEST_RATE_LIMIT_FROM;
 const { CHAT_ROOT } = await import(new URL('../bin/config.mjs', process.env.TEST_DASHBOARD_URL));
 const statusDir = path.join(CHAT_ROOT, 'status');
+const checkpoint = path.join(CHAT_ROOT, 'state', 'coordinator-tick.json');
+const saveDeadline = (deadline) => {
+  mkdirSync(path.dirname(checkpoint), { recursive: true });
+  writeFileSync(checkpoint, JSON.stringify({ rateLimitUntil: deadline, notices: {} }));
+};
+if (limit === 'persisted-startup') saveDeadline(now + 60 * minute);
 let unreadable = null;
 const faults = [];
 function failRead(method, target) {
@@ -56,7 +62,7 @@ if (limit === 'hold-after-scan') {
     return read(target, ...args);
   };
 }
-if (limit === 'publication-batch') {
+if (['publication-batch', 'publication-handoff'].includes(limit)) {
   const read = fs.readFile;
   const list = fs.readdir;
   fs.readdir = async (target, ...args) => {
@@ -87,10 +93,12 @@ if (limit === 'ownership-reads') {
 }
 const calls = [];
 const checks = new Map();
-const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors', 'ci-enrichment-404'].includes(limit);
+const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors', 'ci-enrichment-404', 'persisted-ci'].includes(limit);
 let secondCiPass = false;
 const slowSweep = limit.startsWith('slow-sweep-');
 const pagedInventory = limit.startsWith('paged-inventory-');
+const queueInventory = limit.startsWith('paged-inventory-queue-');
+const reviewRevision = '2026-01-01T00:00:00Z';
 let inventoryPage;
 const pendingCi = [];
 const timeoutBudgets = [];
@@ -129,20 +137,23 @@ cp.execFile = (cmd, args, opts, cb) => {
       inventoryPage = (nodes, cursor, status = 200) => send({ data: { repository: { pullRequests: {
         nodes, pageInfo: { hasNextPage: Boolean(cursor), endCursor: cursor },
       } } } }, status, '', status >= 400 ? 'HTTP ' + status : '');
-      if (!secondCiPass) inventoryPage([{ number: 1, headRefOid: 'sha1' }, { number: 900, headRefOid: 'sha900' }], null);
+      if (!secondCiPass) inventoryPage([1, 900].map((number) => ({
+        number, headRefOid: 'sha' + number, baseRefName: 'main', updatedAt: reviewRevision,
+      })), null);
       return;
     }
     if (slowSweep && secondCiPass && limit === 'slow-sweep-inventory-failure') return send({}, 502, '', 'HTTP 502');
     const nodes = slowSweep ? Array.from({ length: 60 }, (_, i) => ({ number: 60 - i, headRefOid: 'sha' + (60 - i) }))
       : ['ci-budget', 'ci-large'].includes(limit) ? [{ number: 1, headRefOid: 'sha1' }, { number: 2, headRefOid: 'sha2' }]
       : ['publication-ci', 'publication-batch', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number, baseRefName: 'main', updatedAt: '2026-01-01T00:00:00Z' }))
-      : ['publication-owner', 'hold-after-scan'].includes(limit) ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
+      : ['publication-owner', 'hold-after-scan', 'publication-handoff'].includes(limit) ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
       : limit === 'ci-handoff' ? [{ number: 1, headRefOid: secondCiPass ? 'sha4' : 'sha1' }]
       : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
     const body = { data: { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: false } } } } };
     if (limit === 'open') return send({}, 429, '', 'gh: Too Many Requests (HTTP 429)');
     if (limit === 'inventory-502') return send({}, 502, '', 'HTTP 502');
+    if (limit === 'typed-inventory-auth') return send({ message: 'Requires authentication' }, 401);
     if (limit === 'inflight-inventory') { inventory = () => send(body); return; }
     return send(body);
   }
@@ -150,7 +161,7 @@ cp.execFile = (cmd, args, opts, cb) => {
     calls.push('merged');
     if (limit === 'merged') return send({}, 429, '', 'gh: Too Many Requests (HTTP 429)');
     if (limit === 'inflight-inventory' || limit === 'cached') return send({}, 403, '', 'secondary rate limit (HTTP 403)');
-    if (limit === 'retry-after') return send({}, 429, 'Retry-After: 1200\r\n', 'HTTP 429');
+    if (['retry-after', 'persisted-maximum'].includes(limit)) return send({}, 429, 'Retry-After: 1200\r\n', 'HTTP 429');
     if (limit === 'colored-retry-after') return send({}, 429, '\x1b[1;34mRetry-After\x1b[m: 1200\r\n', 'HTTP 429');
     if (limit === 'head') return send({}, 403, '', 'secondary rate limit (HTTP 403)');
     if (limit === 'reset') {
@@ -164,6 +175,7 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (endpoint.includes('/commits/')) {
     const [, sha, kind] = /commits\/sha(\d+)\/([^?]+)/.exec(endpoint);
     calls.push(kind + ':' + sha);
+    if (queueInventory && kind === 'status' && sha === '1') return send({ state: 'success', total_count: 1 });
     if (limit === 'ci-handoff' && kind === 'status') {
       if (sha === '1') { checks.set('old-status', () => send({}, 502, '', 'stale head HTTP 502')); return; }
       return send({ state: 'success', total_count: 1 });
@@ -220,7 +232,7 @@ cp.execFile = (cmd, args, opts, cb) => {
       checks.set(sha, (status) => send({ total_count: 0, check_runs: [] }, status, '', 'HTTP ' + status));
       return;
     }
-    if (limit === 'inflight-ci' && Number(sha) <= 4) {
+    if (['inflight-ci', 'persisted-ci'].includes(limit) && Number(sha) <= 4) {
       checks.set(sha, (status) => send({ total_count: 0, check_runs: [] }, status, '', 'secondary rate limit (HTTP ' + status + ')'));
       return;
     }
@@ -249,7 +261,61 @@ const readBoard = async () => JSON.parse((await boardResponse('GET')).body).prs;
 const readPublication = async (number) => JSON.parse((await boardResponse('GET', '/api/board?publication=' + number)).body).pr;
 
 let result;
-if (slowSweep) {
+if (limit.startsWith('persisted-') || limit === 'typed-inventory-auth') {
+  const snapshot = async () => {
+    const head = await boardResponse('HEAD');
+    const board = await boardResponse('GET');
+    const batch = await boardResponse('GET', '/api/board?publication=1,2');
+    const publication = JSON.parse(batch.body);
+    return {
+      codes: [head.status, board.status, batch.status],
+      deadlines: [head.headers['X-Zippermerge-Rate-Limit-Until'], board.headers['X-Zippermerge-Rate-Limit-Until']].map(Number),
+      prs: JSON.parse(board.body).prs, publication,
+    };
+  };
+  const poll = async () => { for (const name of Object.keys(ordered)) await startup(name); };
+  if (limit === 'persisted-startup') {
+    await poll();
+    result = { during: calls.splice(0), snapshot: await snapshot(), deadline: now + 60 * minute };
+    now = result.deadline;
+    await fire(timeouts.get(60 * minute) || timeouts.get(15 * minute) || timeouts.get(4 * minute));
+    await fire(intervals.get(3 * minute));
+    await fire(intervals.get(5 * minute));
+    result.after = calls;
+  } else if (limit === 'persisted-maximum') {
+    await startup('open');
+    await startup('merged');
+    result = [];
+    for (const saved of [5, 60]) {
+      saveDeadline(now + saved * minute);
+      result.push({ snapshot: await snapshot(), expected: now + Math.max(saved, 20) * minute });
+    }
+  } else if (limit === 'persisted-ci') {
+    await startup('open');
+    const before = calls.splice(0);
+    saveDeadline(now + 60 * minute);
+    await fire(() => { for (const finish of checks.values()) finish(200); });
+    await startup('merged');
+    await startup('nudge');
+    result = { before, after: calls, snapshot: await snapshot(), deadline: now + 60 * minute };
+  } else if (limit === 'persisted-read-errors') {
+    result = [];
+    for (const fault of ['unreadable', 'malformed', 'invalid deadline']) {
+      if (fault === 'unreadable') mkdirSync(checkpoint, { recursive: true });
+      if (fault === 'malformed') writeFileSync(checkpoint, '{');
+      if (fault === 'invalid deadline') saveDeadline('unparseable');
+      await poll();
+      result.push({ fault, calls: calls.splice(0), codes: (await snapshot()).codes });
+      await fs.rm(checkpoint, { recursive: true, force: true });
+    }
+    // A board without a checkpoint is a legitimate first run.
+    await poll();
+    result.push({ calls, codes: (await snapshot()).codes });
+  } else {
+    await startup('open');
+    result = await snapshot();
+  }
+} else if (slowSweep) {
   await startup('open');
   const first = (await readPublication(60))?.checks.conclusion;
   const start = now;
@@ -328,6 +394,26 @@ if (slowSweep) {
     const row = await response;
     result.push([row.owner, row.hold]);
     statusPause = null;
+  }
+} else if (limit === 'publication-handoff') {
+  await startup('open');
+  result = [];
+  const claim = (slug, field) => writeFileSync(path.join(statusDir, slug + '.md'), '# ' + slug + '\nPRs: ' + field + '\n');
+  for (const [alice, bob] of [['', '#1'], ['#1', '#1'], ['', ''], ['#1', '#2']]) {
+    claim('alice', '#1');
+    claim('bob', '');
+    let started, resume;
+    const waiting = new Promise((resolve) => { started = resolve; });
+    pauseHolds = { started, until: new Promise((resolve) => { resume = resolve; }) };
+    countPolicyReads = true;
+    const response = readPublication(1);
+    await waiting;
+    claim('alice', alice);
+    claim('bob', bob);
+    countPolicyReads = false;
+    resume();
+    const row = await response;
+    result.push(row?.owner ?? null);
   }
 } else if (limit === 'publication-batch') {
   writeFileSync(path.join(statusDir, 'alice.md'), '# alice\nPRs: #1, #2\n');
@@ -506,21 +592,57 @@ if (slowSweep) {
   result = { immediate, observed, expected: String(later), calls };
   finishNudge();
 } else if (pagedInventory) {
+  function cacheReady(pairs) {
+    const stateDir = path.join(CHAT_ROOT, 'state');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(path.join(stateDir, 'pr-nudge.json'), JSON.stringify({ rows: pairs.map(([number, headSha]) => ({
+      number, headSha, base: 'main', draft: false, owner: number === 1 ? 'alice' : number === 900 ? 'bob' : null, ready: true, blockers: [],
+      reviewUpdatedAt: reviewRevision, reviewDecision: 'APPROVED', unanswered: 0,
+    })) }));
+  }
+  async function queueSnapshot(numbers) {
+    const { mergeQueue, prs, landingOrder } = JSON.parse((await boardResponse('GET')).body);
+    const rows = numbers.map((number) => mergeQueue.queue.find((pr) => pr.number === number));
+    return { states: rows.map((row) => row?.status ?? null), blockers: rows.map((row) => row?.blockers ?? null),
+      ready: mergeQueue.counts.ready, error: prs.inventoryError, firstToLand: landingOrder.find((row) => row.file === 'shared.mjs')?.first };
+  }
+  if (queueInventory) {
+    for (const [owner, number] of [['alice', 1], ['bob', 900]]) {
+      writeFileSync(path.join(statusDir, owner + '.md'), '# ' + owner + '\nPRs: #' + number + '\nHot files: shared.mjs\n');
+    }
+    cacheReady([[1, 'sha1'], [900, 'sha900']]);
+  }
   await startup('open');
+  const healthyQueue = queueInventory && await queueSnapshot([1, 900]);
   secondCiPass = true;
   now += 4 * minute;
   await fire(timeouts.get(4 * minute));
+  if (limit === 'paged-inventory-queue-outage') {
+    const beforeFailure = await queueSnapshot([1, 900]);
+    await fire(() => inventoryPage([], null, 502));
+    const afterFailure = await queueSnapshot([1, 900]);
+    now += 20 * minute;
+    const afterExpiry = await queueSnapshot([1, 900]);
+    const withheld = [await readPublication(1), await readPublication(900)];
+    await fire(timeouts.get(15 * minute));
+    await fire(() => inventoryPage([1, 900].map((number) => ({ number, headRefOid: 'sha' + number,
+      baseRefName: 'main', updatedAt: reviewRevision })), null));
+    const recovered = await queueSnapshot([1, 900]);
+    result = { healthyQueue, beforeFailure, afterFailure, afterExpiry, withheld, recovered };
+  } else {
   const snapshot = async (numbers) => {
     const { prs } = JSON.parse((await boardResponse('GET', '/api/board?publication=' + numbers.join(','))).body);
     return prs.map((pr) => pr && [pr.sha, pr.checks.conclusion]);
   };
   const nodes = (page) => Array.from({ length: 60 }, (_, i) => {
     const number = (page - 1) * 60 + i + 1;
-    return { number, headRefOid: 'sha' + (number === 1 ? 1001 : number) };
+    return { number, headRefOid: 'sha' + (number === 1 ? 1001 : number), baseRefName: 'main', updatedAt: reviewRevision };
   });
   now += 26000;
   await fire(() => inventoryPage(nodes(1), 'page1'));
   const early = await snapshot([1, 60]);
+  const changedHead = queueInventory && await queueSnapshot([1, 900]);
+  if (queueInventory) cacheReady([[1, 'sha1001'], [720, 'sha720'], [721, 'sha721'], [900, 'sha900']]);
   for (let page = 2; page <= 12; page++) {
     now += 26000;
     await fire(() => inventoryPage(nodes(page), 'page' + page));
@@ -529,12 +651,15 @@ if (slowSweep) {
   now += 26000;
   const duplicate = limit === 'paged-inventory-duplicate';
   const failed = limit === 'paged-inventory-error';
-  await fire(() => inventoryPage([{ number: duplicate ? 1 : 721, headRefOid: duplicate ? 'sha8000' : 'sha721' }], null, failed ? 502 : 200));
+  await fire(() => inventoryPage([{ number: duplicate ? 1 : 721, headRefOid: duplicate ? 'sha8000' : 'sha721',
+    baseRefName: 'main', updatedAt: reviewRevision }], null, failed ? 502 : 200));
   const final = await snapshot([1, 720, 721, 900]);
   const board = await readBoard();
   result = { early, whileOpen, final, firstBoardRow: board.items[0]?.number, size: board.items.length,
     error: board.inventoryError, newHeadRequests: calls.filter((c) => c === 'check-runs:1001').length,
     duplicateRequests: calls.filter((c) => c === 'check-runs:8000').length };
+  if (queueInventory) result = { healthyQueue, changedHead, final: await queueSnapshot([1, 720, 721]), published: final };
+  }
 } else {
   const first = ['detail', 'retry-after', 'colored-retry-after', 'reset'].includes(limit) ? 'merged' : limit === 'nudge-deadline' ? 'nudge' : limit;
   await startup(first);
@@ -590,6 +715,52 @@ function runScenario(t, source) {
   assert.equal(result.status, 0, result.stdout + result.stderr);
   return JSON.parse(result.stdout);
 }
+
+function assertDashboardDeadline(snapshot, expected) {
+  assert.deepEqual(snapshot.codes, [200, 200, 200]);
+  assert.deepEqual(snapshot.deadlines, [expected, expected]);
+  assert.equal(snapshot.prs.rateLimited, true);
+  assert.equal(snapshot.publication.rateLimitUntil, expected);
+}
+
+test('a persisted coordinator deadline survives a dashboard restart and expires normally', (t) => {
+  const { during, after, snapshot, deadline } = runScenario(t, 'persisted-startup');
+  assert.deepEqual(during, []);
+  assertDashboardDeadline(snapshot, deadline);
+  assert.deepEqual(after, ['open', 'merged', 'nudge']);
+});
+
+test('a persisted coordinator deadline and the in-memory deadline use their maximum', (t) => {
+  for (const { snapshot, expected } of runScenario(t, 'persisted-maximum')) {
+    assertDashboardDeadline(snapshot, expected);
+    assert.equal(snapshot.publication.inventoryStatus, 200);
+  }
+});
+
+test('a persisted coordinator deadline stops queued and in-flight CI follow-ups', (t) => {
+  const { before, after, snapshot, deadline } = runScenario(t, 'persisted-ci');
+  assert.deepEqual(before, ['open', 'check-runs:1', 'check-runs:2', 'check-runs:3', 'check-runs:4']);
+  assert.deepEqual(after, []);
+  assertDashboardDeadline(snapshot, deadline);
+});
+
+test('persisted coordinator deadline read errors block requests and board status until recovery', (t) => {
+  const rows = runScenario(t, 'persisted-read-errors');
+  const recovered = rows.pop();
+  for (const { fault, calls, codes } of rows) {
+    assert.deepEqual(calls, [], fault);
+    assert.ok(codes.every((code) => code >= 500), fault + ': ' + codes);
+  }
+  assert.deepEqual(recovered, { calls: ['open', 'merged', 'nudge'], codes: [200, 200, 200] });
+});
+
+test('a typed inventory 401 survives generic GitHub text in board and publication responses', (t) => {
+  const { prs, publication } = runScenario(t, 'typed-inventory-auth');
+  assert.equal(prs.inventoryError, 'Requires authentication');
+  assert.equal(prs.inventoryStatus, 401);
+  assert.equal(publication.inventoryStatus, 401);
+  assert.equal(publication.rateLimitUntil, 0);
+});
 
 for (const [source, expected] of [
   ['open', ['open']],
@@ -752,6 +923,10 @@ test('publication sees failed and pending same-head reruns before combined statu
   assert.deepEqual(conclusions(after), ['failure', 'pending', 'success']);
 });
 
+test('publication samples the current explicit owner after a paused hold read', (t) => {
+  assert.deepEqual(runScenario(t, 'publication-handoff'), ['bob', null, null, 'alice']);
+});
+
 test('publication sees hold rules changed while the ownership scan is paused', (t) => {
   assert.deepEqual(runScenario(t, 'hold-after-scan'), [
     ['alice', 'hold: freeze'], ['alice', 'hold: release'], ['alice', null], ['alice', ''],
@@ -793,6 +968,33 @@ test('nudge stderr pauses the dashboard and extends the deadline while the child
   assert.equal(immediate, true);
   assert.deepEqual(calls, ['nudge']);
   assert.equal(observed, expected);
+});
+
+test('cached queue READY withholds retained rows on inventory failure until recovery', (t) => {
+  const { healthyQueue, beforeFailure, afterFailure, afterExpiry, withheld, recovered } = runScenario(t, 'paged-inventory-queue-outage');
+  for (const good of [healthyQueue, beforeFailure, recovered]) {
+    assert.deepEqual(good.states, ['ready', 'ready']);
+    assert.equal(good.ready, 2);
+    assert.equal(good.firstToLand, 'alice');
+  }
+  for (const stale of [afterFailure, afterExpiry]) {
+    assert.deepEqual(stale.states, ['needs-work', 'needs-work']);
+    assert.equal(stale.ready, 0);
+    assert.equal(stale.error, 'HTTP 502');
+    assert.equal(stale.firstToLand, null);
+    for (const blockers of stale.blockers) assert.match(blockers.join(' '), /inventory.*(unverified|unavailable|stale)/i);
+  }
+  assert.deepEqual(withheld, [null, null]);
+});
+
+test('cached queue READY checks each inventory page and staged replacement head', (t) => {
+  const { healthyQueue, changedHead, final, published } = runScenario(t, 'paged-inventory-queue-slow');
+  assert.deepEqual(healthyQueue.states, ['ready', 'ready']);
+  assert.deepEqual(changedHead.states, ['needs-work', 'ready']);
+  assert.deepEqual(final.states, ['needs-work', 'ready', 'ready']);
+  assert.equal(final.ready, 2);
+  assert.match(final.blockers[0].join(' '), /inventory.*(unverified|unavailable|stale)/i);
+  assert.deepEqual(published, [null, ['sha720', 'none'], ['sha721', 'none'], null]);
 });
 
 for (const [source, first] of [['retry-after', 'merged'], ['colored-retry-after', 'merged'], ['reset', 'merged'], ['nudge-deadline', 'nudge']]) {
