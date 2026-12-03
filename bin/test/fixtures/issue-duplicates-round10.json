@@ -1,0 +1,8 @@
+[
+  {
+    "number": 36,
+    "state": "open",
+    "title": "landingSuggestion recommends landing a PR whose CI is failing first",
+    "body": "## Summary\n`landingSuggestion` tells people to \"land it first\" for a PR whose CI is failing.\n\n## Where\n`dashboard/server.mjs:805-843` (`CI_RANK`, `landingRank`, `landingSuggestion`), description text at line 830.\n\n## Steps to reproduce\nTwo sessions overlap on a hot file. A has a ready PR with `ci: failure` (rank 3); B has only a draft (rank 4) or no PR (rank 5). `first` becomes A because 3 < 4, and the suggestion reads: \"A's PR #N is ready but CI is failing: land it first, then B rebases onto main ...\".\n\n## Expected\nCLAUDE.md: \"the first PR that is green and ready lands\". A failing PR should not be recommended; say to fix CI first, or set no `first`.\n\n## Actual\n`first` is set for any PR ranked strictly better than the next, including failures.\n\n## Severity\nP3.\n\n## Suggested fix\nOnly set `first` when `top.ci` is `success` or `pending`; for `failure` emit \"fix CI on #N, then ...\".\n\n\n<!-- zm-fp: dashboard/server.mjs:landingsuggestion:failing-ci-first -->\n_Found by bug-hunt agent `oscar`._\n"
+  }
+]

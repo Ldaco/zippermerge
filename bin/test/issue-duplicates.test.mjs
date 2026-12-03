@@ -18,6 +18,11 @@ const [lockRace, promptPlaceholders] = JSON.parse(
 const migrationReports = JSON.parse(
   readFileSync(new URL('fixtures/issue-duplicates-round6.json', import.meta.url), 'utf8'),
 );
+const [landingSuggestion] = JSON.parse(
+  readFileSync(new URL('fixtures/issue-duplicates-round10.json', import.meta.url), 'utf8'),
+);
+
+const rootFiles = ['CLAUDE.md', 'PROMPT.md', 'chat.sh', 'entry.sh', 'example.sh', 'other.mjs', 'other.sh', 'secondary.sh', 'worker.mjs'];
 
 function issue(number, fingerprint, fields = {}) {
   return { number, state: 'open', body: `## Summary\n\n<!-- zm-fp: ${fingerprint} -->\n`, ...fields };
@@ -82,8 +87,13 @@ function fixture(t, issues, comments = {}) {
         assert.deepEqual(args.slice(1), ['--paginate', '--slurp']);
         return JSON.stringify(data.issues);
       }
+      if (resource === ${JSON.stringify(`repos/${repo}/git/trees/HEAD`)}) {
+        assert.deepEqual(args.slice(1), []);
+        const files = ${JSON.stringify(rootFiles)};
+        return JSON.stringify({ truncated: false, tree: files.map(path => ({ path, type: 'blob' })) });
+      }
       const match = /^(.*)\/(\d+)\/comments(\?per_page=100)?$/.exec(resource);
-      assert.equal(match?.[1], endpoint, 'only issue and issue comment endpoints are allowed');
+      assert.equal(match?.[1], endpoint, 'unexpected GitHub API endpoint: ' + resource);
       const number = Number(match[2]);
       if (match[3]) {
         assert.deepEqual(args.slice(1), ['--paginate', '--slurp']);
@@ -209,8 +219,11 @@ for (const [label, report] of [
 
 for (const [label, summary, where, marker, matches] of [
   ['direct failure', '`tasks/run.sh queue` crashes.', '', '', true],
+  ['soft-wrapped direct failure', '`tasks/run.sh queue`\ncrashes.', '', '', true],
+  ['failure in a separate paragraph', '`tasks/run.sh queue`\n\ncrashes.', '', '', false],
   ['running command', 'Running `sh ./tasks/run.sh queue` hangs.', '', '', true],
   ['different affected file by line', '`tasks/run.sh queue` fails.', '`other.sh:5`', '', false],
+  ['different affected file by line and column', '`tasks/run.sh queue` fails.', '`other.sh:5:8`', '', false],
   ['different affected file by symbol', '`tasks/run.sh queue` fails.', '`other.sh:drain`', '', false],
   ['setup alone', '`tasks/run.sh queue` populates the queue.', '', '', false],
   ['failure of another subject', '`tasks/run.sh queue` succeeds but the consumer crashes.', '`tasks/run.sh:5`', '', false],
@@ -271,6 +284,7 @@ test('adds other files to a fingerprinted report through line-backed locations',
 
 for (const [citation, matches] of [
   ['`notify` at `lib/check.mjs:12-15`', true],
+  ['`notify` at `lib/check.mjs:12:8`', true],
   ['`notify` at `lib/check.mjs` lines 12–15', true],
   ['`./lib/check.mjs#L12-L15` (`notify`)', true],
   ['`lib/check.mjs` near line 12 (`notify`)', true],
@@ -278,7 +292,9 @@ for (const [citation, matches] of [
   ['`notify` at `lib/check.mjs`', false],
   ['`lib/check.mjs:notify`', false],
   ['`notify` at `lib/check.mjs`. See lines 12-15.', false],
-  ['`notify` at `lib/check.mjs`\nlines 12-15', false],
+  ['`notify` at `lib/check.mjs`\nlines 12-15', true],
+  ['`notify` at `lib/check.mjs`\n\nlines 12-15', false],
+  ['`notify` at `lib/check.mjs`  \nlines 12-15', false],
 ]) {
   test(`line evidence for a fingerprinted secondary location: ${citation}`, (t) => {
     const body = `## Where\n${citation}\n\n<!-- zm-fp: entry.sh:run:old -->`;
@@ -314,7 +330,7 @@ test('matches source-cased Markdown to grouped lowercase fingerprints from #103'
   assert.equal(result.stdout.trim(), '#180 possible duplicate of #103 (dashboard/views/workspace.html:mqQueueRow)');
 });
 
-test('distinguishes a bare filename from a dotted symbol in Where', { skip: 'P3 requires file evidence' }, (t) => {
+test('distinguishes a bare filename from a dotted symbol in Where', (t) => {
   const { run } = fixture(t, [[
     issue(1, 'worker.mjs:Queue.drain:old'),
     issue(2, '', { body: '## Where\n`worker.mjs` (`Queue.drain`)' }),
@@ -324,7 +340,17 @@ test('distinguishes a bare filename from a dotted symbol in Where', { skip: 'P3 
   assert.equal(result.stdout.trim(), '#2 possible duplicate of #1 (worker.mjs:Queue.drain)');
 });
 
-test('treats two file citations in Where as files', { skip: 'P3 requires file evidence' }, (t) => {
+for (const reference of ['`worker.mjs:5-6`', '`worker.mjs` lines 5–6']) {
+  test(`binds the dotted symbol to the line-backed file in ${reference}`, (t) => {
+    const body = `## Where\n${reference} (\`Queue.drain\`)\n\n<!-- zm-fp: entry.sh:run:old -->`;
+    const { run, posts } = fixture(t, [[issue(1, '', { body }), issue(2, 'worker.mjs:Queue.drain:drop')]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }]);
+  });
+}
+
+test('treats two file citations in Where as files', (t) => {
   const { run, posts } = fixture(t, [[
     issue(1, '', { body: '## Where\n`chat.sh:55`, `CLAUDE.md`' }),
     issue(2, '', { body: '## Where\n`chat.sh:110`, `CLAUDE.md`' }),
@@ -332,6 +358,87 @@ test('treats two file citations in Where as files', { skip: 'P3 requires file ev
   const result = run('--comment');
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(posts(), []);
+});
+
+test('keeps two line-backed dotted filenames from forming a symbol pair', (t) => {
+  const { run, posts } = fixture(t, [[
+    issue(1, '', { body: '## Where\n`worker.mjs:12`, `other.mjs` line 7' }),
+    issue(2, '', { body: '## Where\n`worker.mjs:83`, `other.mjs` line 39' }),
+  ]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '');
+  assert.deepEqual(posts(), []);
+});
+
+for (const [description, fence, exampleLine, close] of [
+  ['backticks', '```markdown', 'example text', '```'],
+  ['four backticks enclosing three', '````markdown', '```', '````'],
+  ['tildes', '~~~markdown', '```', '~~~'],
+]) {
+  test(`ignores example headings, locations and fingerprints fenced with ${description}`, (t) => {
+    const { run, posts } = fixture(t, [[
+      issue(1, 'worker.mjs:fakeFingerprint:old'),
+      issue(2, 'other.mjs:fakeLocation:old'),
+      issue(3, 'chat.sh:archive:old'),
+      issue(4, '', { body: [
+        '## Summary',
+        'The report contains this example.',
+        '',
+        fence,
+        exampleLine,
+        '## Where',
+        '`other.mjs:fakeLocation`',
+        '<!-- zm-fp: worker.mjs:fakeFingerprint:sample -->',
+        close,
+        '',
+        '## Where',
+        '`archive` in `chat.sh`.',
+      ].join('\n') }),
+    ]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '#4 possible duplicate of #3 (chat.sh:archive)');
+    assert.deepEqual(posts(), [{ number: 4, body: 'possible duplicate of #3' }]);
+  });
+}
+
+test('binds each Where symbol to the file in its own pair', (t) => {
+  const { run, posts } = fixture(t, [[
+    issue(1, 'chat.sh:archive:old'),
+    issue(2, 'bin/issue-duplicates.mjs:scan:old'),
+    issue(3, 'chat.sh:scan:wrong-file'),
+    issue(4, 'bin/issue-duplicates.mjs:archive:wrong-file'),
+    issue(5, '', { body: '## Where\n`archive` in `chat.sh:55`, `scan` in `bin/issue-duplicates.mjs:110`.' }),
+  ]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#5 possible duplicate of #1 (chat.sh:archive)',
+    '#5 possible duplicate of #2 (bin/issue-duplicates.mjs:scan)',
+  ]);
+  assert.deepEqual(posts(), [
+    { number: 5, body: 'possible duplicate of #1' },
+    { number: 5, body: 'possible duplicate of #2' },
+  ]);
+});
+
+test('retains every parenthesized Where symbol in historical #36', (t) => {
+  const { run, posts } = fixture(t, [[
+    landingSuggestion,
+    issue(180, 'dashboard/server.mjs:CI_RANK:another-report'),
+    issue(181, 'dashboard/server.mjs:landingRank:another-report'),
+    issue(182, 'dashboard/server.mjs:landingSuggestion:another-report'),
+    issue(183, 'dashboard/server.mjs:first:prose-only'),
+  ]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#180 possible duplicate of #36 (dashboard/server.mjs:CI_RANK)',
+    '#181 possible duplicate of #36 (dashboard/server.mjs:landingRank)',
+    '#182 possible duplicate of #36 (dashboard/server.mjs:landingSuggestion)',
+  ]);
+  assert.deepEqual(posts(), [180, 181, 182].map(number => ({ number, body: 'possible duplicate of #36' })));
 });
 
 test('pairs adjacent Where references in either order and accepts line ranges', (t) => {
