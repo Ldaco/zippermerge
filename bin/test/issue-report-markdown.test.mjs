@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { reportTokens } from '../issue-report-tokens.mjs';
+
+const sample = ['## Example', '`sample.mjs:fake`', '<!-- zm-fp: sample.mjs:fake:example -->'];
+const real = ['## Where', '`live.mjs:fix`', '<!-- zm-fp: live.mjs:fix:real -->'];
+const visible = ['where `live.mjs:fix`', 'live.mjs:fix:real'];
+
+function evidence(lines) {
+  return [...reportTokens(lines.join('\n'))].flatMap(({ fingerprint, section, tokens }) => {
+    if (fingerprint) return [fingerprint];
+    return tokens.filter(({ kind }) => kind === 'code').map(({ value }) => `${section} \`${value}\``);
+  });
+}
+
+for (const [name, example] of [
+  ['plain', ['<pre>', ...sample, '</pre>']],
+  ['case, attributes and nested code tags', ['   <PrE class="sample"><code>', ...sample, '</code></pRE>']],
+  ['opening tag continued on the next line', ['<PRE', 'class="sample">', ...sample, '</PRE>']],
+  ['closing tag lookalike', ['<pre>', '</prelude>', ...sample, '</pre>']],
+  ['ordered list', ['10. <pre>', ...sample.map(line => '    ' + line), '    </pre>']],
+  ['blockquote containing a list', ['> - <pre>', ...sample.map(line => '>   ' + line), '>   </pre>']],
+  ['unclosed list example followed by an outside heading', ['- <pre>', ...sample.map(line => '  ' + line)]],
+  ['fence and comment delimiters inside raw HTML', ['<pre>', '~~~', '<!--', ...sample, '</pre>']],
+]) {
+  test(`excludes raw preformatted content: ${name}`, () => {
+    assert.deepEqual(evidence([...example, ...real]), visible);
+  });
+}
+
+for (const [name, prefix] of [
+  ['tag-name lookalike', ['<prefix>']],
+  ['inline tag in prose', ['The opening tag is <pre>.']],
+  ['tag in a fence', ['~~~html', '<pre>', '~~~']],
+  ['tag in an indented example', ['    <pre>']],
+  ['tag in an ordinary HTML comment', ['<!--', '<pre>', '-->']],
+]) {
+  test(`retains the report after a pre tag literal: ${name}`, () => {
+    assert.deepEqual(evidence([...prefix, ...real]), visible);
+  });
+}
+
+for (const count of [0, 1, 2, 3, 4]) {
+  test(`interprets a comment opener after ${count} backslashes`, () => {
+    const opener = 'The template contains ' + '\\'.repeat(count) + '<!--';
+    const lines = [opener, ...real.slice(0, 2), '-->', real[2]];
+    assert.deepEqual(evidence(lines), count % 2 ? visible : visible.slice(1));
+  });
+}

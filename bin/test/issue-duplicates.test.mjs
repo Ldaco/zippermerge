@@ -67,11 +67,18 @@ const bsdHardening = issue(159, '', {
   ].join('\r\n'),
 });
 
-function fixture(t, issues, comments = {}, { files = rootFiles, treeStatus = 'complete' } = {}) {
+function fixture(t, issues, comments = {}, { files = rootFiles, treeStatus = 'complete', bodyLength = 0 } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'zm-issue-duplicates-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = path.join(dir, 'state.json');
-  writeFileSync(state, JSON.stringify({ issues, comments, posts: [], treeLookups: 0 }));
+  writeFileSync(state, JSON.stringify({ issues, comments, posts: [], treeLookups: 0, pages: [] }));
+  const emitter = path.join(dir, 'emit-issues.mjs');
+  if (bodyLength) writeFileSync(emitter, `
+    import { readFileSync } from 'node:fs';
+    const rows = JSON.parse(readFileSync(0, 'utf8'));
+    for (const row of rows.flat()) row.body = row.body.padStart(${bodyLength}, 'x');
+    process.stdout.write(JSON.stringify(rows));
+  `);
   const mock = path.join(dir, 'gh.mjs');
   writeFileSync(mock, String.raw`
     import assert from 'node:assert/strict';
@@ -81,14 +88,35 @@ function fixture(t, issues, comments = {}, { files = rootFiles, treeStatus = 'co
 
     const state = ${JSON.stringify(state)};
     const endpoint = ${JSON.stringify(`repos/${repo}/issues`)};
-    childProcess.execFileSync = (command, [api, ...args]) => {
+    const execFile = childProcess.execFileSync;
+    childProcess.execFileSync = (command, [api, ...args], options) => {
       assert.equal(command, 'gh');
       assert.equal(api, 'api');
       const data = JSON.parse(readFileSync(state, 'utf8'));
-      const resource = args[0];
-      if (resource === endpoint + '?state=open&sort=created&direction=asc&per_page=100') {
-        assert.deepEqual(args.slice(1), ['--paginate', '--slurp']);
-        return JSON.stringify(data.issues);
+      const [resource, query] = args[0].split('?');
+      const params = new URLSearchParams(query);
+      function list(pages) {
+        assert.equal(params.get('per_page'), '100');
+        const page = Number(params.get('page') ?? 1);
+        const slurp = args.includes('--slurp');
+        assert.deepEqual(args.slice(1), slurp ? ['--paginate', '--slurp'] : []);
+        data.pages.push([resource, slurp ? 'all' : page]);
+        writeFileSync(state, JSON.stringify(data));
+        const items = pages.flat();
+        const response = slurp ? pages : items.slice((page - 1) * 100, page * 100);
+        if (resource === endpoint && ${JSON.stringify(bodyLength)} > 0) {
+          // A real child's stdout exercises the exact maxBuffer the CLI passes to gh.
+          return execFile(process.execPath, [${JSON.stringify(emitter)}], {
+            ...options, stdio: ['pipe', 'pipe', 'pipe'], input: JSON.stringify(response),
+          });
+        }
+        return JSON.stringify(response);
+      }
+      if (resource === endpoint) {
+        assert.equal(params.get('state'), 'open');
+        assert.equal(params.get('sort'), 'created');
+        assert.equal(params.get('direction'), 'asc');
+        return list(data.issues);
       }
       if (resource === ${JSON.stringify(`repos/${repo}/git/trees/HEAD`)}) {
         assert.deepEqual(args.slice(1), []);
@@ -102,13 +130,10 @@ function fixture(t, issues, comments = {}, { files = rootFiles, treeStatus = 'co
         const files = ${JSON.stringify(files)};
         return JSON.stringify({ truncated: status === 'truncated', tree: files.map(path => ({ path, type: 'blob' })) });
       }
-      const match = /^(.*)\/(\d+)\/comments(\?per_page=100)?$/.exec(resource);
+      const match = /^(.*)\/(\d+)\/comments$/.exec(resource);
       assert.equal(match?.[1], endpoint, 'unexpected GitHub API endpoint: ' + resource);
       const number = Number(match[2]);
-      if (match[3]) {
-        assert.deepEqual(args.slice(1), ['--paginate', '--slurp']);
-        return JSON.stringify(data.comments[number] ?? [[]]);
-      }
+      if (query) return list(data.comments[number] ?? [[]]);
       const [method, verb, field, body] = args.slice(1);
       assert.deepEqual([method, verb, field], ['--method', 'POST', '-f']);
       assert.match(body, /^body=possible duplicate of #\d+$/);
@@ -124,18 +149,42 @@ function fixture(t, issues, comments = {}, { files = rootFiles, treeStatus = 'co
     run: (...args) => spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, cli, repo, ...args], { encoding: 'utf8' }),
     posts: () => JSON.parse(readFileSync(state, 'utf8')).posts,
     treeLookups: () => JSON.parse(readFileSync(state, 'utf8')).treeLookups,
+    pages: () => JSON.parse(readFileSync(state, 'utf8')).pages,
   };
 }
 
 test('finds #9 and #20 by file and symbol across open-issue pages', (t) => {
+  const otherIssues = Array.from({ length: 97 }, (_, i) => ({ number: 100 + i, state: 'open', body: null }));
   const { run, posts } = fixture(t, [
-    [suffixOrder, issue(2, 'chat.sh:new:closed', { state: 'closed' }), issue(3, 'chat.sh:new:pr', { pull_request: {} })],
+    [suffixOrder, issue(2, 'chat.sh:new:closed', { state: 'closed' }), issue(3, 'chat.sh:new:pr', { pull_request: {} }), ...otherIssues],
     [markerSkips, issue(21, 'other.sh:new:different-file'), issue(22, 'chat.sh:post:different-symbol'), issue(23, 'chat.sh:new')],
   ]);
   const result = run();
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '#20 possible duplicate of #9 (chat.sh:new)');
   assert.deepEqual(posts(), []);
+});
+
+test('scans nine pages larger in aggregate than the gh stdout buffer', (t) => {
+  const bodyLength = 40_000;
+  const pageCount = 9;
+  const pageSize = 100;
+  assert.ok(bodyLength < 65_536 && bodyLength * pageCount * pageSize > 32 * 1024 * 1024);
+  const reports = Array.from({ length: pageCount * pageSize }, (_, index) => ({
+    number: index + 1, state: 'open', body: '',
+  }));
+  // Put the numerically earlier match on the final page. The emitter leaves the
+  // fingerprint at the end of each 40,000-character body.
+  reports[0] = issue(900, 'worker.mjs:drain:last');
+  reports[899] = issue(1, 'worker.mjs:drain:first');
+  const issuePages = Array.from({ length: pageCount }, (_, i) => reports.slice(i * pageSize, (i + 1) * pageSize));
+  const { run, pages, posts } = fixture(t, issuePages, {}, { bodyLength });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '#900 possible duplicate of #1 (worker.mjs:drain)');
+  assert.deepEqual(posts(), [{ number: 900, body: 'possible duplicate of #1' }]);
+  const requested = pages().filter(([resource]) => resource === `repos/${repo}/issues`).map(([, page]) => page);
+  assert.deepEqual(requested, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 });
 
 test('finds #103 and #109 through a shared symbol in grouped fingerprints', (t) => {
@@ -157,6 +206,93 @@ test('matches the CSS class fingerprint in historical #97', (t) => {
   assert.equal(result.stdout.trim(), '#180 possible duplicate of #97 (dashboard/views/workspace.html:.tbl-th)');
   assert.deepEqual(posts(), [{ number: 180, body: 'possible duplicate of #97' }]);
 });
+
+for (const [path, symbol] of [
+  ['app/[slug]/page.tsx', 'Page'],
+  ['app/(public)/[slug]/page.tsx', 'Page'],
+  ['src/routes/+page.svelte', 'load'],
+]) {
+  test(`matches a route fingerprint to its Where citation for ${path}`, (t) => {
+    const { run, posts } = fixture(t, [[
+      issue(1, `${path}:${symbol}:first`),
+      issue(2, '', { body: `## Where\n\`${symbol}\` in \`${path}:15\`.` }),
+    ]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), `#2 possible duplicate of #1 (${path}:${symbol})`);
+    assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }]);
+  });
+}
+
+for (const [number, file, symbol] of [
+  [97, 'dashboard/views/workspace.html', '.tbl-th'],
+  [55, 'dashboard/index.html', '--text-3'],
+]) {
+  test(`matches the CSS symbol in historical #${number} to Markdown Where evidence`, (t) => {
+    const original = round11Reports.find((r) => r.number === number);
+    assert.ok(original, `missing original issue #${number}`);
+    const { run, posts } = fixture(t, [[original, issue(180, '', { body: `## Where\n\`${file}:17\` (\`${symbol}\`).` })]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), `#180 possible duplicate of #${number} (${file}:${symbol})`);
+    assert.deepEqual(posts(), [{ number: 180, body: `possible duplicate of #${number}` }]);
+  });
+}
+
+test('binds both config names in #134 without importing a later prose reference', (t) => {
+  const body = '## Where\n`bin/config.mjs:45-48`: `REPO` and `REPO_COMMON` default to `\'\'`. `bin/guard.mjs:240` and `bin/capture.mjs:704` return out of scope when `REPO_COMMON` is empty.';
+  const { run, posts } = fixture(t, [[
+    issue(134, '', { body }),
+    issue(181, 'bin/config.mjs:REPO:first'),
+    issue(182, 'bin/config.mjs:REPO_COMMON:second'),
+    issue(183, 'bin/capture.mjs:REPO_COMMON:prose'),
+  ]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#181 possible duplicate of #134 (bin/config.mjs:REPO)',
+    '#182 possible duplicate of #134 (bin/config.mjs:REPO_COMMON)',
+  ]);
+  assert.deepEqual(posts(), [181, 182].map(number => ({ number, body: 'possible duplicate of #134' })));
+});
+
+test('matches #74 and #82 through symbols following abbreviated line ranges', (t) => {
+  const file = 'dashboard/views/atc.html';
+  const { run, posts } = fixture(t, [[
+    issue(74, '', { body: '## Where\n`dashboard/views/atc.html:186`, `:292–323`, `:325–339` (`openPr`, `drawSequence`, `drawLanded`).' }),
+    issue(82, '', { body: '## Where\n`dashboard/views/atc.html:155–157`, `:263–273`, `:305–309` (`riderCount`, `blip`, `drawSequence`).' }),
+    issue(181, `${file}:drawLanded:specific-to-74`),
+    issue(182, `${file}:blip:specific-to-82`),
+  ]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    `#82 possible duplicate of #74 (${file}:drawSequence)`,
+    `#181 possible duplicate of #74 (${file}:drawLanded)`,
+    `#182 possible duplicate of #82 (${file}:blip)`,
+  ]);
+  assert.deepEqual(posts(), [
+    { number: 82, body: 'possible duplicate of #74' },
+    { number: 181, body: 'possible duplicate of #74' },
+    { number: 182, body: 'possible duplicate of #82' },
+  ]);
+});
+
+for (const [description, example] of [
+  ['raw pre block', '<pre>\n## Where\n`example.sh:fake`\n<!-- zm-fp: worker.mjs:fake:copied -->\n</pre>'],
+  ['escaped comment opener', 'The literal opener \\<!-- is shown in the template.'],
+]) {
+  test(`keeps the real Where following a ${description}`, (t) => {
+    const { run, posts } = fixture(t, [[
+      issue(1, 'worker.mjs:fake:trap'), issue(2, 'example.sh:fake:trap'), issue(3, 'chat.sh:new:first'),
+      issue(4, '', { body: '## Summary\n' + example + '\n\n## Where\n`chat.sh:new`' }),
+    ]]);
+    const result = run('--comment');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '#4 possible duplicate of #3 (chat.sh:new)');
+    assert.deepEqual(posts(), [{ number: 4, body: 'possible duplicate of #3' }]);
+  });
+}
 
 test('matches tracked extensionless root fingerprints across path spellings and ignores untracked topics', (t) => {
   const { run, posts, treeLookups } = fixture(t, [[
@@ -656,8 +792,9 @@ test('lists all shared locations on one line and posts once per issue pair', (t)
 });
 
 test('posts missing pair comments and skips comments from previous scans', (t) => {
-  const { run, posts } = fixture(t, [[markerSkips, suffixOrder, issue(25, 'chat.sh:new:third-report')]], {
-    25: [[{ body: 'Thanks for the report.' }], [{ body: 'possible duplicate of #9' }]],
+  const firstPage = Array.from({ length: 100 }, (_, i) => ({ body: `Earlier comment ${i + 1}` }));
+  const { run, posts, pages } = fixture(t, [[markerSkips, suffixOrder, issue(25, 'chat.sh:new:third-report')]], {
+    25: [firstPage, [{ body: 'possible duplicate of #9' }]],
   });
   for (let i = 0; i < 2; i += 1) {
     const result = run('--comment');
@@ -670,4 +807,6 @@ test('posts missing pair comments and skips comments from previous scans', (t) =
     { number: 20, body: 'possible duplicate of #9' },
     { number: 25, body: 'possible duplicate of #20' },
   ]);
+  const requested = pages().filter(([resource]) => resource.endsWith('/25/comments')).map(([, page]) => page);
+  assert.deepEqual(requested, [1, 2, 1, 2]);
 });
