@@ -92,6 +92,7 @@ for (const { number, body } of reports) {
 const grouped = '(`CI_RANK`, `landingRank`, `landingSuggestion`)';
 for (const [number, label, before, after] of [
   [36, 'group order', grouped, '(`landingSuggestion`, `CI_RANK`, `landingRank`)'],
+  [36, 'final conjunction', grouped, '(`CI_RANK`, `landingRank`, and `landingSuggestion`)'],
   [36, 'soft-wrapped group', grouped, '(`CI_RANK`,\n `landingRank`,\n `landingSuggestion`)'],
   [127, 'soft-wrapped citation', '`warn_overlaps`, `chat.sh:122-138`', '`warn_overlaps`,\n`chat.sh:122-138`'],
 ]) {
