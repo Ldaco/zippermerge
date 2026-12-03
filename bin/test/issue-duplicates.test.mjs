@@ -1000,6 +1000,8 @@ for (const [description, verb, message, headers] of [
   ['rate-limited POST', 'POST', 'gh: API rate limit exceeded (HTTP 403)'],
   ['POST with a Retry-After header', 'POST', 'gh: Forbidden (HTTP 403)', 'HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n{}'],
   ['POST with an exhausted rate limit', 'POST', 'gh: Forbidden (HTTP 403)', 'HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n\r\n{}'],
+  ['POST with a secondary limit in the response body', 'POST', 'gh: Forbidden (HTTP 403)',
+    'HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 12\r\n\r\n{"message":"You have exceeded a secondary rate limit."}'],
   ['timed-out POST', 'POST', 'spawnSync gh ETIMEDOUT'],
   ['denied GET of existing comments', 'GET', 'gh: Resource not accessible by integration (HTTP 403)'],
   ['transient GET of existing comments', 'GET', 'gh: Service Unavailable (HTTP 503)'],

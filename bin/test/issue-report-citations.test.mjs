@@ -34,6 +34,12 @@ for (const [name, text, expected] of [
     [cite('a.mjs', 'first', '8'), cite('a.mjs', 'second', '8')]],
   ['adjacent groups in opposite orientations', '`a.mjs:1`: `first`, `second` and `third` @ `b.mjs:2`.',
     [cite('a.mjs', 'first', '1'), cite('b.mjs', 'second', '2'), cite('b.mjs', 'third', '2')]],
+  ['completed groups in opposite orientations', '`a.mjs:1`: `first` and `second`, `third` and `fourth` in `b.mjs:2`.',
+    [cite('a.mjs', 'first', '1'), cite('a.mjs', 'second', '1'), cite('b.mjs', 'third', '2'), cite('b.mjs', 'fourth', '2')]],
+  ['comma attaches the first symbol to the preceding file', '`a.mjs:1`, `first`, `second` and `third` in `b.mjs:2`.',
+    [cite('a.mjs', 'first', '1'), cite('b.mjs', 'second', '2'), cite('b.mjs', 'third', '2')]],
+  ['forward list ends at its conjunction', '`a.mjs:1`: `first` and `second`, `sample` is just an example.',
+    [cite('a.mjs', 'first', '1'), cite('a.mjs', 'second', '1')]],
   ['separate preposed groups', '`one` and `two` in `a.mjs:1`; `three` and `four` in `b.mjs:2`.',
     [cite('a.mjs', 'one', '1'), cite('a.mjs', 'two', '1'), cite('b.mjs', 'three', '2'), cite('b.mjs', 'four', '2')]],
   ['prose interrupts a preposed list', '`first` is mentioned elsewhere. `second` in `b.mjs:2`.',
@@ -42,6 +48,12 @@ for (const [name, text, expected] of [
     [cite('a.mjs', 'shapeItems', '11')]],
   ['enclosing function after a soft wrap', '`a.mjs:11` (`items.slice(0, 6)`\nin `shapeItems`).',
     [cite('a.mjs', 'shapeItems', '11')]],
+  ['property belongs to enclosing function', '`a.mjs:11` (`items.length` in `shapeItems`).',
+    [cite('a.mjs', 'shapeItems', '11')]],
+  ['indexed property belongs to enclosing function', '`a.mjs:11` (`items[0].name` in `shapeItems`).',
+    [cite('a.mjs', 'shapeItems', '11')]],
+  ['enclosing-function evidence requires a located outer file', '`pkg/a.mjs` (`items.slice(0, 6)` in `shapeItems`).', []],
+  ['a located file inside parentheses is a file', '`a.mjs:11` (`b.mjs:3` in `shapeItems`).', []],
   ['unrelated discussion in parentheses', '`a.mjs:11` (`items.slice(0, 6)` is compared with `shapeItems`).', []],
   ['a second file is not an enclosing symbol', '`a.mjs:11` (`items.slice(0, 6)` in `lib/b.mjs:12`).', []],
   ['trailing description in parentheses', '`ui.mjs:12` (`open`, `draw`; see `other` for details).',
@@ -68,6 +80,11 @@ test('a directed CSS citation can name a class even when the tree is unavailable
     [cite('ui.html', '.tbl-th', '5')]);
 });
 
+test('a tracked root file inside parentheses is a file', () => {
+  const body = where('`a.mjs:11` (`items.length` in `shapeItems`).');
+  assert.deepEqual(issueRecords(body, new Set(['items.length'])), []);
+});
+
 test('a compact citation keeps every explicitly listed line', () => {
   assert.deepEqual(issueRecords(where('`ui.html:.tabs:2,5-7,9`')),
     ['2', '5-7', '9'].map((line) => cite('ui.html', '.tabs', line)));
@@ -75,6 +92,7 @@ test('a compact citation keeps every explicitly listed line', () => {
 
 for (const [label, summary, files, expected] of [
   ['Since an issue', 'Since #50, `render` stalls.', '`src/ui.mjs:12`', [cite('src/ui.mjs', 'render')]],
+  ['After an issue without a comma', 'After #50 `render` stalls.', '`src/ui.mjs:12`', [cite('src/ui.mjs', 'render')]],
   ['After a PR', 'After PR #50,\n`render` stalls.', '`src/ui.mjs:12`', [cite('src/ui.mjs', 'render')]],
   ['two Where files', 'Since #50, `render` stalls.', '`a.mjs:1` and `b.mjs:2`', []],
   ['an earlier sentence', 'We tested the fix. Since #50, `render` stalls.', '`src/ui.mjs:12`', []],
