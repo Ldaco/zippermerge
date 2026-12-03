@@ -1,5 +1,18 @@
 import { readFile } from 'node:fs/promises';
 
+export function ownershipState(pr, incomplete = false) {
+  if (incomplete || !pr) return 'incomplete';
+  const hasOwner = typeof pr.owner === 'string' && pr.owner.length > 0;
+  if (!Object.hasOwn(pr, 'ownershipState')) return hasOwner ? 'assigned' : 'unassigned';
+  if (pr.ownershipState === 'assigned' && hasOwner) return 'assigned';
+  if (pr.ownershipState === 'unassigned' && !pr.owner) return 'unassigned';
+  return pr.ownershipState === 'ambiguous' ? 'ambiguous' : 'incomplete';
+}
+
+export function ownershipBlocker(state) {
+  return state === 'ambiguous' || state === 'incomplete' ? `PR ownership is ${state}` : '';
+}
+
 export async function readHoldRules(file) {
   try {
     const rules = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));

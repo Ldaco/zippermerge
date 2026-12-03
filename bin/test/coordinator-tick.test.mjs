@@ -75,9 +75,12 @@ function scratchBoard(t) {
           ...(publication && posting && 'checksBeforePost' in replay && { checks: replay.checksBeforePost ?? undefined }),
         }));
         if (publication) {
-          const pr = items.find((pr) => String(pr.number) === publication);
-          const hold = pr && await readLandingHold(path.join(root, 'state', 'pr-holds.json'), pr).catch(() => null);
-          return Response.json({ pr: pr ? { ...pr, hold } : null });
+          const prs = await Promise.all(publication.split(',').map(async (number) => {
+            const pr = items.find((item) => String(item.number) === number);
+            const hold = pr && await readLandingHold(path.join(root, 'state', 'pr-holds.json'), pr).catch(() => null);
+            return pr ? { ...pr, hold } : null;
+          }));
+          return Response.json({ pr: prs[0], prs });
         }
         return Response.json({ ...replay.board, prs: { ...prs, items } }, { headers: replay.headers });
       }
@@ -232,9 +235,9 @@ function scratchBoard(t) {
     return result;
   }
   const replay = (input, requireCi) => run('', { TEST_COORDINATOR_REPLAY: JSON.stringify(input) }, requireCi);
-  function runChat(args, input) {
+  function runChat(args, input, stdin) {
     const result = spawnSync('bash', [chatScript, ...args], {
-      cwd: root, encoding: 'utf8', windowsHide: true,
+      cwd: root, encoding: 'utf8', windowsHide: true, input: stdin,
       env: {
         ...process.env, CHAT_DIR: root.replaceAll('\\', '/'), ZM_HUMAN: 'human', ZM_PR_REPO: 'example/repo',
         ...(input && {
@@ -438,6 +441,7 @@ test('an unverified PR lookup failure is visible to the scheduler and preserves 
 for (const [label, response, rateLimited] of [
   ['denied access', { status: 403, headers: 'X-RateLimit-Remaining: 4999\r\n', body: { message: 'Resource not accessible by integration' } }, false],
   ['bare forbidden', { status: 403 }, false],
+  ['unusable retry header', { status: 403, headers: 'Retry-After: unknown\r\n' }, false],
   ['GraphQL permission error', { body: { errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] } }, false],
   ['primary quota exhausted', { status: 403, headers: 'X-RateLimit-Remaining: 0\r\n' }, true],
   ['secondary rate limit', { status: 403, headers: 'X-RateLimit-Remaining: 4999\r\n', body: { message: 'You have exceeded a secondary rate limit.' } }, true],
@@ -478,6 +482,14 @@ for (const cachedOwner of [null, 'alpha']) {
     assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), calls);
     assert.equal(replay(unique).status, 0);
     assert.deepEqual(posts(), delivered);
+    if (cachedOwner === null) {
+      const head = 'b'.repeat(40);
+      const reply = replayPullRequest({ findings: true, headRefOid: head,
+        commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] } });
+      const board = replayBoard([{ number: 123, owner: 'alpha', ownershipState: 'assigned', sha: head }]);
+      assert.equal(replay({ board, github: { 'example/repo#123': reply } }).status, 0);
+      assert.equal(posts().length, 4, 'a new head must have its own verdict and finding delivery');
+    }
     assert.equal(replay({ board: boardFor('zeta', 'assigned'), github }).status, 0);
     assert.equal(posts().filter((post) => post.includes('@zeta ')).length, 2);
   });
@@ -494,6 +506,26 @@ test('the publication snapshot defers an uncertain claim even when a cached slug
     assert.equal(runChat(post, { ...input, ownershipBeforePost }).status, 75, ownershipBeforePost);
   }
   assert.deepEqual(posts(), []);
+});
+
+test('a grouped owner nudge checks every row at the board append', (t) => {
+  const { runChat, posts } = scratchBoard(t);
+  const item = { owner: 'alpha', ownershipState: 'assigned' };
+  const rows = [123, 124].map((number) => ({ number, owner: 'alpha', head: replayHead, draft: false,
+    baseRef: 'main', hold: '', ci: 'success', ciBlocker: null, ready: true }));
+  const args = ['post', 'chat', 'note', '@alpha PR readiness: 2 of 2 ready to squash.', '--delivery-id', '123', '--nudge'];
+  for (const [label, change] of [
+    ['handoff', { owner: 'beta' }], ['ambiguous', { ownershipState: 'ambiguous' }],
+    ['unknown head', { sha: null }], ['unknown draft', { draft: null }], ['rerun', { checks: summarizeCi(null) }],
+  ]) {
+    const board = replayBoard([{ ...item, number: 123 }, { ...item, number: 124, ...change }]);
+    assert.equal(runChat(args, { board }, JSON.stringify(rows)).status, 75, label);
+  }
+  assert.deepEqual(posts(), []);
+  const board = replayBoard([{ ...item, number: 123 }, { ...item, number: 124 }]);
+  const confirmed = runChat(args, { board }, JSON.stringify(rows));
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(posts().length, 1);
 });
 
 test('authentication errors reported by the dashboard and direct lookup share one incident', (t) => {
@@ -1037,7 +1069,7 @@ for (const [label, evidence, expected] of [
   });
 }
 
-for (const [label, checks, blocked, requireCi = true] of [
+const publicationCiCases = [
   ['failed check run with successful commit status', summarizeCi([failedRun], 'success'), true],
   ['successful check run with failed commit status', summarizeCi([successfulRun], 'failure'), true],
   ['pending check run with unknown commit status', summarizeCi([pendingRun], 'unknown'), true],
@@ -1053,14 +1085,38 @@ for (const [label, checks, blocked, requireCi = true] of [
   ['a green summary without separate source evidence', { conclusion: 'success' }, true],
   ['successful check run', successfulChecks, false],
   ['successful commit status', summarizeCi([], 'success'), false],
-]) {
-  test(`publication checks same-head CI for ${label} after GitHub returned SUCCESS`, (t) => {
+];
+
+for (const requireCi of [true, false]) {
+  test(`a queued READY waits for fresh CI evidence with requireCi=${requireCi}`, async (t) => {
+    const { root, replay, runChat, posts } = scratchBoard(t);
+    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+    assert.equal(replay({ ...input, interruptBeforeAppend: true }, requireCi).status, 72);
+    const post = JSON.parse(readFileSync(path.join(root, 'interrupted-post.json'), 'utf8'));
+    writeFileSync(path.join(root, 'posting'), '');
+    for (const [label, checks, blocked, required = true] of publicationCiCases) {
+      if (!blocked || required !== requireCi) continue;
+      await t.test(label, () => {
+        const result = runChat(post, { ...input, checksBeforePost: checks });
+        assert.equal(result.status, 75, result.stderr);
+        assert.deepEqual(posts(), []);
+      });
+    }
+    assert.equal(replay(input, requireCi).status, 0);
+    assert.equal(posts().length, 1);
+    assert.match(posts()[0], /@agent READY/);
+  });
+}
+
+for (const [label, checks, blocked, requireCi = true] of publicationCiCases) {
+  if (blocked) continue;
+  test(`publication accepts ${label} after GitHub returned SUCCESS`, (t) => {
     const { replay, posts } = scratchBoard(t);
     const board = replayBoard();
     const input = { board, github: { 'example/repo#123': replayPullRequest() } };
     const result = replay({ ...input, checksBeforePost: checks }, requireCi);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(posts().length, blocked ? 0 : 1);
+    assert.equal(posts().length, 1);
     assert.equal(replay(input).status, 0);
     assert.equal(posts().length, 1);
     assert.match(posts()[0], /@agent READY/);

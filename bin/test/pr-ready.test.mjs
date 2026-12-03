@@ -437,6 +437,57 @@ function chatContents(directory) {
   });
 }
 
+test('standalone board readiness applies an owner hold to the current base and accepts a genuinely unassigned PR', (t) => {
+  const { chatRoot, cli, launch, setPullRequest } = cliFixture(t);
+  setPullRequest(pullRequest({ baseRefName: 'release' }));
+  const status = path.join(chatRoot, 'status');
+  mkdirSync(status);
+  mkdirSync(path.join(chatRoot, 'state'));
+  writeFileSync(path.join(chatRoot, 'state', 'pr-holds.json'), JSON.stringify({ byOwnerNonMainBase: { agent: 'release freeze' } }));
+  const file = path.join(status, 'agent.md');
+  writeFileSync(file, '# agent\nPRs: #99 (discuss #123)\nNext: assess #123\n');
+  const unassigned = launch(cli, '123');
+  assert.equal(unassigned.status, 0, unassigned.stdout + unassigned.stderr);
+  writeFileSync(file, '# agent\nPRs: #99 (discuss #123)\nPRs: https://github.com/Acme/Widgets/pull/123\n');
+  const before = chatContents(chatRoot);
+  const held = launch(cli, REPO, '123');
+  assert.equal(held.status, 1, held.stdout + held.stderr);
+  assert.match(held.stdout, /hold: release freeze/);
+  assert.deepEqual(chatContents(chatRoot), before);
+  setPullRequest(pullRequest({ baseRefName: 'main' }));
+  const onMain = launch(cli, '123');
+  assert.equal(onMain.status, 0, onMain.stdout + onMain.stderr);
+});
+
+test('standalone board readiness fails closed on competing claims or an unreadable status directory', (t) => {
+  const { chatRoot, cli, launch } = cliFixture(t);
+  const status = path.join(chatRoot, 'status');
+  mkdirSync(status);
+  writeFileSync(path.join(status, 'one.md'), '# one\nPRs: #123\n');
+  writeFileSync(path.join(status, 'two.md'), '# two\nPRs: #123\n');
+  const ambiguous = launch(cli, '123');
+  assert.equal(ambiguous.status, 1, ambiguous.stdout + ambiguous.stderr);
+  assert.match(ambiguous.stdout, /PR ownership is ambiguous/);
+  rmSync(status, { recursive: true });
+  writeFileSync(status, 'the status directory cannot be listed');
+  const unreadable = launch(cli, '123');
+  assert.equal(unreadable.status, 1, unreadable.stdout + unreadable.stderr);
+  assert.match(unreadable.stdout, /PR ownership is incomplete/);
+});
+
+test('standalone board readiness leaves another explicit repository independent of local assignments and holds', async (t) => {
+  const chatRoot = temporaryChat(t);
+  writeFileSync(path.join(chatRoot, 'status'), 'unreadable ownership');
+  mkdirSync(path.join(chatRoot, 'state'));
+  writeFileSync(path.join(chatRoot, 'state', 'pr-holds.json'), JSON.stringify({ byNumber: { 123: 'internal release' } }));
+  const lines = [];
+  const code = await runPrReady(['other/repo', '123'], {
+    repo: REPO, chatRoot, request: () => response(pullRequest()), stdout: (line) => lines.push(line),
+  });
+  assert.equal(code, 0, lines.join('\n'));
+  assert.match(lines[0], /^READY other\/repo#123 /);
+});
+
 for (const state of ['APPROVED', 'COMMENTED']) {
   test(`read-only CLI honors coordinator-verified finding clearance after a push for a ${state} review`, (t) => {
     const { chatRoot, cli, launch, setPullRequest } = cliFixture(t);
@@ -472,11 +523,13 @@ for (const state of ['APPROVED', 'COMMENTED']) {
     // Use a different review ID for the clearance actually observed on H2.
     const verified = { ...clearance, id: 'verified' };
     if (state === 'APPROVED') {
-      // A regular file here forces ENOTDIR on every platform, including elevated Windows runs.
-      writeFileSync(stateDir, 'coordinator storage is unavailable');
+      // Limit the simulated I/O failure to review history. Landing hold policy remains readable.
+      mkdirSync(stateDir);
+      mkdirSync(path.join(stateDir, 'coordinator-tick.json'));
+      writeFileSync(path.join(stateDir, 'review-clearances'), 'cannot list legacy markers');
       check(HEAD, [finding, verified], 0, /^READY /);
       check(nextHead, [finding, verified, freshReview], 1, /review findings from reviewer/);
-      rmSync(stateDir);
+      rmSync(stateDir, { recursive: true });
     }
     check(HEAD, [finding, verified], 0, /^READY /);
     check(nextHead, [finding, verified, freshReview], 1, /review findings from reviewer/);

@@ -36,6 +36,8 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
   }
   const execFile = childProcess.execFile;
   childProcess.execFile = (cmd, args, opts, cb) => {
+    // This fixture drives the nudge directly at the two readiness checkpoints.
+    if (cmd === process.execPath && args[0]?.endsWith('pr-nudge.mjs')) return queueMicrotask(() => cb(null, '', ''));
     if (cmd === 'git' && args.includes('merge-tree') && args.includes('refs/heads/broken') && args.includes('refs/heads/alice')) {
       const err = Object.assign(new Error('timed out'), { killed: true });
       return queueMicrotask(() => cb(err, '', ''));
@@ -133,9 +135,8 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
       return child;
     };
     const nudgeScript = path.join(nudge, 'bin', 'pr-nudge.mjs');
-    const nudgeState = path.join(nudge, 'state', 'pr-nudge.json');
-    await mkdir(path.dirname(nudgeState), { recursive: true });
-    await Promise.all([chat, nudge].map((root) => writeFile(path.join(root, 'state', 'pr-holds.json'), JSON.stringify(holds))));
+    const nudgeState = path.join(chat, 'state', 'pr-nudge.json');
+    await writeFile(path.join(chat, 'state', 'pr-holds.json'), JSON.stringify(holds));
     assert.deepEqual(await once(launch({ ZM_TEST_SCENARIO: 'prior-readiness' }, nudgeScript), 'exit'), [0, null]);
     const prior = JSON.parse(await readFile(nudgeState, 'utf8'));
     assert.deepEqual(prior.rows.map((row) => [row.number, row.base, row.ready]),

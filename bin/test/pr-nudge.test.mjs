@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -19,48 +19,85 @@ const reviewWithMoreThreads = {
 
 const preload = String.raw`
 import cp from 'node:child_process';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
 
 const mode = process.env.MOCK_GRAPH;
 if (mode === 'deadline-limit' || mode === 'early-limit') Date.now = () => 1700000000000;
 const midRun = mode === 'mid-run-limit';
 const ownership = mode === 'ownership' ? JSON.parse(process.env.MOCK_NEXT_GRAPH) : null;
-const item = { number: 7, sha: 'board-head', baseRef: 'main', draft: false, hold: '', checks: { conclusion: 'success' } };
-const items = ownership ? [{ ...item, ...ownership.board }]
+const item = { number: 7, sha: 'board-head', baseRef: 'main', draft: false, hold: '',
+  checks: { conclusion: 'success', checkRuns: 'success', commitStatus: 'none', total: 1 } };
+const items = ownership ? (Array.isArray(ownership.board) ? ownership.board : [ownership.board]).map((row) => ({ ...item, ...row }))
   : mode.endsWith('-limit')
   ? Array.from({ length: 7 }, (_, i) => ({ number: 7 + i, owner: 'alpha', sha: 'board-head', baseRef: 'main' }))
   : [{ number: 7, sha: 'board-head', baseRef: 'main' }];
 let dashboardLimited = false;
 const pending = [];
-let publicationReads = 0;
 globalThis.fetch = async (url) => ({
   ok: true,
   headers: new Headers(midRun ? { 'X-Zippermerge-Rate-Limit-Until': dashboardLimited ? Date.now() + 900000 : '0' } : {}),
   json: async () => {
     if (ownership && new URL(url).searchParams.has('publication')) {
-      const live = ownership.live?.[publicationReads++] ?? ownership.board;
-      console.log('mock publication ' + publicationReads);
-      return { pr: { ...item, ...live } };
+      const attempt = Number(process.env.MOCK_PUBLICATION_ATTEMPT);
+      if (!attempt) throw new Error('only the guarded append may revalidate a nudge');
+      const numbers = new URL(url).searchParams.get('publication').split(',').map(Number);
+      const live = ownership.live?.[attempt - 1];
+      const prs = numbers.map((number, i) => ({
+        ...items.find((pr) => pr.number === number), ...(Array.isArray(live) ? live[i] : live),
+      }));
+      console.log('mock publication ' + attempt + ' for ' + numbers.join(','));
+      return prs.length === 1 ? { pr: prs[0], prs } : { prs };
     }
     return { prs: { rateLimited: mode === 'backoff', ownershipIncomplete: ownership?.incomplete, items } };
   },
 });
 let postAttempts = 0;
+const deliveries = new Map();
+const execFile = cp.execFile;
 cp.execFile = (cmd, args, opts, cb) => {
   if (cmd === 'bash') {
-    if (ownership?.retry && !postAttempts++) {
-      console.log('mock post failed');
-      return cb(new Error('temporarily unavailable'), '', '');
+    const [script, verb, slug, kind, text, flag, nonce, guard] = args;
+    if (verb !== 'post' || slug !== 'chat' || kind !== 'note' || flag !== '--delivery-id' || !/^\d{1,39}$/.test(nonce)
+      || guard !== '--nudge') throw new Error('expected guarded nudge with a delivery ID');
+    const attempt = ++postAttempts;
+    if (!opts.env?.CHAT_DIR || realpathSync.native(opts.env.CHAT_DIR) !== realpathSync.native(process.env.ZM_DIR)
+      || realpathSync.native(path.dirname(script)) !== realpathSync.native(process.env.MOCK_INSTALL_ROOT)) {
+      throw new Error('chat must use the installed script and write under the configured coordination folder');
     }
-    console.log('mock owner note');
-    cb(null, '', '');
-    return;
+    const log = path.join(opts.env.CHAT_DIR, 'log');
+    mkdirSync(log, { recursive: true });
+    const tmp = path.join(log, '.prepared-' + nonce);
+    writeFileSync(tmp, 'from: chat\nkind: note\nat: 2026-01-01T00:00:00Z\n\n' + text + '\n');
+    const destination = path.join(log, ownership?.retry && attempt === 1 ? 'missing' : '', '20260101T000000Z_chat_note-delivery-' + nonce + '.md');
+    const helper = path.join(path.dirname(script), 'bin', 'coordinator-publication.mjs');
+    const child = execFile(process.execPath, ['--import', import.meta.url, helper, '--nudge', nonce, tmp, destination],
+      { ...opts, env: { ...opts.env, MOCK_PUBLICATION_ATTEMPT: String(attempt) } }, (error, out, err) => {
+        process.stdout.write(out);
+        if (!error && existsSync(destination)) console.log('mock owner note');
+        if (error && error.code !== 75) console.log('mock post failed');
+        cb(error, out, err);
+      });
+    const end = child.stdin.end.bind(child.stdin);
+    child.stdin.end = (payload) => {
+      const prior = deliveries.get(text);
+      if (prior && (prior.nonce !== nonce || prior.payload !== payload)) throw new Error('retry changed the delivery ID or expected rows');
+      deliveries.set(text, { nonce, payload });
+      return end(payload);
+    };
+    return child;
   }
   if (cmd !== 'gh') throw new Error('Unexpected command ' + cmd);
   if (mode === 'backoff') throw new Error('Unexpected GitHub call during backoff');
   if (mode.endsWith('-limit')) console.log('mock GitHub call');
   const graphql = args[1] === 'graphql';
-  if (ownership && graphql) return cb(null, '${graph(completeReview)}', '');
+  if (ownership && graphql) {
+    const data = JSON.parse('${graph(completeReview)}');
+    const prs = data.data.repository.pullRequests;
+    prs.nodes = items.map((pr) => ({ ...prs.nodes[0], number: pr.number }));
+    return cb(null, JSON.stringify(data), '');
+  }
   if (mode === 'early-limit') {
     if (args[1].endsWith('/pulls/7')) {
       pending.unshift(() => cb(new Error('gh failed'), 'HTTP/2.0 429\nRetry-After: 1200\r\n\r\n', 'HTTP 429'));
@@ -106,16 +143,18 @@ cp.execFile = (cmd, args, opts, cb) => {
 syncBuiltinESMExports();
 `;
 
-function fixture(t) {
+function fixture(t, separateCode = false) {
   const root = mkdtempSync(path.join(tmpdir(), 'zippermerge-nudge-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const chat = path.join(root, 'chat');
   const repo = path.join(root, 'repo');
   const stateDir = path.join(chat, 'state');
-  const bin = path.join(chat, 'bin');
+  const install = separateCode ? path.join(root, 'installation') : chat;
+  const bin = path.join(install, 'bin');
   mkdirSync(stateDir, { recursive: true });
-  mkdirSync(bin);
-  for (const file of ['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'config.mjs']) {
+  mkdirSync(bin, { recursive: true });
+  for (const file of ['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'config.mjs',
+    'coordinator-publication.mjs', 'pr-readiness.mjs', 'pr-assignment.mjs']) {
     copyFileSync(new URL(`../${file}`, import.meta.url), path.join(bin, file));
   }
   const init = spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' });
@@ -124,11 +163,12 @@ function fixture(t) {
   writeFileSync(mock, preload);
   const state = path.join(stateDir, 'pr-nudge.json');
   return {
-    state,
+    state, install,
     run(response, next = '', mergeHead = 'board-head', mergeBase = 'main', ...args) {
       const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, path.join(bin, 'pr-nudge.mjs'), ...args], {
         encoding: 'utf8',
-        env: { ...process.env, CHAT_DIR: chat, ZM_REPO: repo, ZM_PR_REPO: 'test/repo', MOCK_GRAPH: response, MOCK_NEXT_GRAPH: next, MOCK_MERGE_HEAD: mergeHead, MOCK_MERGE_BASE: mergeBase },
+        env: { ...process.env, CHAT_DIR: separateCode ? '' : chat, ZM_DIR: chat, MOCK_INSTALL_ROOT: install,
+          ZM_REPO: repo, ZM_PR_REPO: 'test/repo', MOCK_GRAPH: response, MOCK_NEXT_GRAPH: next, MOCK_MERGE_HEAD: mergeHead, MOCK_MERGE_BASE: mergeBase },
       });
       assert.equal(result.status, 0, result.stdout + result.stderr);
       return result;
@@ -200,6 +240,53 @@ test('nudge revalidates assigned ownership before an owner note and again before
   const delivered = run('ownership', JSON.stringify({ board, live: [board] }), 'board-head', 'main', '--post');
   assert.match(delivered.stdout, /mock owner note/);
   assert.ok(readState().posted.alice);
+});
+
+test('nudge defers a newly held or failing PR and preserves its prior row and post history', (t) => {
+  const { state, run, readState } = fixture(t);
+  const board = { owner: 'alice', ownershipState: 'assigned' };
+  const previous = { rows: [{ number: 7, owner: 'alice', ready: false, blockers: ['draft'] }], posted: { alice: { at: 123, sig: 'previous' } } };
+  writeFileSync(state, JSON.stringify(previous));
+  for (const changed of [{ hold: 'hold: release freeze' }, { checks: { conclusion: 'failure', failure: 1 } }]) {
+    const { stdout } = run('ownership', JSON.stringify({ board, live: [{ ...board, ...changed }] }), 'board-head', 'main', '--post');
+    assert.doesNotMatch(stdout, /mock owner note/);
+    assert.deepEqual(readState().rows, previous.rows);
+    assert.deepEqual(readState().posted, previous.posted);
+  }
+});
+
+test('a grouped nudge goes through one guarded publication lookup for both rows', (t) => {
+  const { run, readState } = fixture(t);
+  const board = [7, 8].map((number) => ({ number, owner: 'alice', ownershipState: 'assigned' }));
+  for (const current of [[{ hold: 'hold: release freeze' }, {}], [{}, {}]]) {
+    const { stdout } = run('ownership', JSON.stringify({ board, live: [current] }), 'board-head', 'main', '--post');
+    assert.match(stdout, /mock publication 1 for 7,8/);
+    assert.equal(stdout.includes('mock owner note'), !current[0].hold);
+    assert.equal(Boolean(readState().posted.alice), !current[0].hold);
+  }
+});
+
+test('nudge withholds readiness and posting when landing hold rules are malformed', (t) => {
+  const { state, run, readState } = fixture(t);
+  writeFileSync(path.join(path.dirname(state), 'pr-holds.json'), '{"byNumber":[]}');
+  const board = { owner: 'alice', ownershipState: 'assigned' };
+  const { stdout } = run('ownership', JSON.stringify({ board, live: [board] }), 'board-head', 'main', '--post');
+  assert.equal(readState().rows[0].ready, false);
+  assert.match(readState().rows[0].blockers.join(' '), /holds unknown/i);
+  assert.doesNotMatch(stdout, /mock owner note/);
+});
+
+test('nudge reads holds and posts from an installation separate from the configured coordination folder', (t) => {
+  const { state, install, run, readState } = fixture(t, true);
+  writeFileSync(path.join(path.dirname(state), 'pr-holds.json'), JSON.stringify({ byNumber: { 7: 'release freeze' } }));
+  const board = { owner: 'alice', ownershipState: 'assigned' };
+  const { stdout } = run('ownership', JSON.stringify({ board, live: [{ ...board, hold: 'hold: release freeze' }] }), 'board-head', 'main', '--post');
+  assert.match(stdout, /mock owner note/);
+  assert.equal(readState().rows[0].ready, false);
+  assert.deepEqual(readState().rows[0].blockers, ['hold: release freeze']);
+  assert.ok(readState().posted.alice);
+  assert.equal(existsSync(path.join(install, 'state')), false);
+  assert.equal(existsSync(path.join(install, 'log')), false);
 });
 
 test('a head change between the board and GitHub reads withholds readiness', (t) => {

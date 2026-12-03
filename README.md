@@ -58,6 +58,8 @@ The command prints one `READY` or `NOT READY` line per PR, with blockers for eac
 
 A PR must be open, out of draft, and have a clean GitHub merge state. It needs a submitted review from an independent reviewer on the current head with a non-empty body or a top-level inline comment. Empty reply reviews, self-reviews, and dismissed reviews do not count. An active change request blocks readiness across pushes, and GitHub's `CHANGES_REQUESTED` decision also blocks readiness. All review threads, including outdated ones, must be resolved. GitHub errors, including rate limits and partial GraphQL responses, block readiness.
 
+When a review headline names a commit, that SHA must match the review's attached commit for it to clear findings or count toward readiness. For the board's configured repository the CLI also checks explicit PR claims and applies landing holds to the current base and owner. Competing claims or unreadable assignment data block readiness until the board can verify ownership.
+
 By default, the CLI accepts successful CI or an absent check rollup (`CI=none`). Use `--require-ci` if the repository expects checks. This requires a `SUCCESS` rollup and blocks readiness while GitHub registers checks for a new head.
 
 To enforce landing order, add an optional `deps.json` alongside `config.env` in the coordination folder (`CHAT_DIR` if set). Keys and dependencies are fully qualified PR references. For example, `{"owner/repo#124": ["owner/repo#123"]}` makes #124 wait for #123 to merge.

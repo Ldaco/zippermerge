@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
 import { ciBlocker } from '../pr-ci.mjs';
 
 // Drive the dashboard's normal pollers without opening a port or contacting GitHub.
@@ -16,6 +15,7 @@ import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 
 const timeouts = new Map();
 const intervals = new Map();
@@ -38,6 +38,25 @@ function failRead(method, target) {
   faults.push(unreadable);
 }
 const ownershipWarnings = [];
+let countPolicyReads = false;
+let pauseHolds;
+const policyReads = { sessions: 0, holds: 0 };
+if (limit === 'publication-batch') {
+  const read = fs.readFile;
+  const list = fs.readdir;
+  fs.readdir = async (target, ...args) => {
+    if (countPolicyReads && target === statusDir) policyReads.sessions++;
+    return list(target, ...args);
+  };
+  fs.readFile = async (target, ...args) => {
+    if (countPolicyReads && target === path.join(CHAT_ROOT, 'state', 'pr-holds.json')) {
+      policyReads.holds++;
+      pauseHolds.started();
+      await pauseHolds.until;
+    }
+    return read(target, ...args);
+  };
+}
 if (limit === 'ownership-reads') {
   console.warn = (...args) => ownershipWarnings.push(args.join(' '));
   for (const method of ['readFile', 'stat', 'readdir']) {
@@ -61,6 +80,9 @@ let finishNudge;
 const rateError = new Error('gh failed');
 cp.execFile = (cmd, args, opts, cb) => {
   if (cmd === process.execPath && args[0]?.endsWith('pr-nudge.mjs')) {
+    if (args[0] !== fileURLToPath(process.env.TEST_NUDGE_URL) || opts.env.CHAT_DIR !== CHAT_ROOT) {
+      throw new Error('dashboard must run the installed nudge with the configured coordination folder');
+    }
     calls.push('nudge');
     if (limit === 'nudge-live') {
       nudgeStderr = new PassThrough();
@@ -83,7 +105,7 @@ cp.execFile = (cmd, args, opts, cb) => {
   };
   if (endpoint.includes('state=open') || endpoint === 'graphql') {
     calls.push('open');
-    const nodes = ['publication-ci', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number, baseRefName: 'main' }))
+    const nodes = ['publication-ci', 'publication-batch', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number, baseRefName: 'main' }))
       : limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
       : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
@@ -96,10 +118,10 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (endpoint.includes('state=closed')) {
     calls.push('merged');
     if (limit === 'merged') return send({}, 429, '', 'gh: Too Many Requests (HTTP 429)');
-    if (limit === 'inflight-inventory' || limit === 'cached') return send({}, 403, '', 'HTTP 403');
+    if (limit === 'inflight-inventory' || limit === 'cached') return send({}, 403, '', 'secondary rate limit (HTTP 403)');
     if (limit === 'retry-after') return send({}, 429, 'Retry-After: 1200\r\n', 'HTTP 429');
     if (limit === 'colored-retry-after') return send({}, 429, '\x1b[1;34mRetry-After\x1b[m: 1200\r\n', 'HTTP 429');
-    if (limit === 'head') return send({}, 403, '', 'HTTP 403');
+    if (limit === 'head') return send({}, 403, '', 'secondary rate limit (HTTP 403)');
     if (limit === 'reset') {
       const reset = (now + 30 * minute) / 1000;
       return send({}, 403, 'X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: ' + reset + '\r\n', 'HTTP 403');
@@ -111,6 +133,10 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (endpoint.includes('/commits/')) {
     const [, sha, kind] = /commits\/sha(\d+)\/([^?]+)/.exec(endpoint);
     calls.push(kind + ':' + sha);
+    if (limit === 'publication-batch' && kind === 'check-runs') {
+      const conclusion = secondCiPass && sha === '1' ? 'failure' : 'success';
+      return send({ total_count: 1, check_runs: [{ id: Number(sha), status: 'completed', conclusion }] });
+    }
     if (limit === 'publication-ci') {
       if (kind === 'status') {
         const body = { state: 'success', total_count: 1 };
@@ -144,11 +170,11 @@ cp.execFile = (cmd, args, opts, cb) => {
       return;
     }
     if (limit === 'inflight-ci' && Number(sha) <= 4) {
-      checks.set(sha, (status) => send({ total_count: 0, check_runs: [] }, status, '', 'HTTP ' + status));
+      checks.set(sha, (status) => send({ total_count: 0, check_runs: [] }, status, '', 'secondary rate limit (HTTP ' + status + ')'));
       return;
     }
     if (limit === 'mixed-errors' && sha === '1') return send({}, 502, '', 'HTTP 502');
-    if (limit === 'mixed-errors' && sha === '2') return send({}, 403, '', 'HTTP 403');
+    if (limit === 'mixed-errors' && sha === '2') return send({}, 403, '', 'secondary rate limit (HTTP 403)');
     if (limit === 'ci-enrichment-404' && sha === '1') return send({}, 404, '', 'HTTP 404');
     return send({ total_count: 0, check_runs: [] });
   }
@@ -205,6 +231,28 @@ if (limit === 'inflight-ci') {
   await fire(() => { checks.get('status-1')(); checks.get('2')(200); checks.get('4')(200); });
   now += 3000;
   result = { before, during, afterFailure, completed: await readChecks() };
+} else if (limit === 'publication-batch') {
+  writeFileSync(path.join(statusDir, 'alice.md'), '# alice\nPRs: #1, #2\n');
+  await startup('open');
+  const batch = async (numbers) => JSON.parse((await boardResponse('GET', '/api/board?publication=' + numbers)).body).prs;
+  const before = await batch('1,2');
+  let started;
+  let release;
+  const waiting = new Promise((resolve) => { started = resolve; });
+  pauseHolds = { started, until: new Promise((resolve) => { release = resolve; }) };
+  countPolicyReads = true;
+  const pending = batch('1,2');
+  await waiting;
+  // Both rows were green when the request began. The first fails during the shared policy read.
+  secondCiPass = true;
+  now += 5 * minute;
+  await fire(timeouts.get(5 * minute));
+  release();
+  const after = await pending;
+  countPolicyReads = false;
+  const missing = await batch('2,999,1');
+  now += 5 * minute;
+  result = { before, after, missing, expired: await batch('1,2'), policyReads };
 } else if (limit === 'publication-ci') {
   const numbers = [1, 2, 3];
   const readChecks = () => Promise.all(numbers.map(async (number) => (await readPublication(number)).checks));
@@ -277,6 +325,8 @@ if (limit === 'inflight-ci') {
     unavailable.push(await readPublication(1));
     unreadable = null;
     const recovered = await snapshot();
+    writeFileSync(path.join(stateDir, 'pr-holds.json'), '{"byNumber":[]}');
+    await snapshot();
     result = { coldDirectory, coldFile, warm, warmFile, warmStat, warmDirectory, recovered, unavailable, warnings: ownershipWarnings,
       decisions, faults, aliased: CHAT_ROOT !== process.env.CHAT_DIR };
   }
@@ -395,13 +445,6 @@ function runScenario(t, source) {
     chatDir = path.join(root, 'chat-junction');
     symlinkSync(chat, chatDir, 'junction');
   }
-  const nudgeBin = path.join(chat, 'bin');
-  if (source === 'cached') {
-    mkdirSync(nudgeBin);
-    for (const file of ['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'config.mjs']) {
-      copyFileSync(new URL(`../${file}`, import.meta.url), path.join(nudgeBin, file));
-    }
-  }
   const init = spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' });
   assert.equal(init.status, 0, init.stderr);
   const result = spawnSync(process.execPath, ['--input-type=module'], {
@@ -411,7 +454,7 @@ function runScenario(t, source) {
       ...process.env, CHAT_DIR: chatDir, ZM_REPO: repo, ZM_PR_REPO: 'test/repo',
       BOARD_CACHE_FILE: path.join(chat, 'board-cache.json'),
       TEST_DASHBOARD_URL: new URL('../../dashboard/server.mjs', import.meta.url).href,
-      TEST_NUDGE_URL: pathToFileURL(path.join(nudgeBin, 'pr-nudge.mjs')).href,
+      TEST_NUDGE_URL: new URL('../pr-nudge.mjs', import.meta.url).href,
       PORT: '4747', TEST_RATE_LIMIT_FROM: source,
     },
   });
@@ -515,7 +558,7 @@ test('incomplete ownership scans retain readable and cached claims and withhold 
 
 test('merge queue withholds cached green and landing for ambiguous or incomplete ownership', (t) => {
   const { decisions } = runScenario(t, 'ownership-reads');
-  const [, , warm, partial, , , recovered] = decisions;
+  const [, , warm, partial, , , recovered, malformedHolds] = decisions;
   assert.deepEqual(warm.map((row) => row.status), ['landing', 'ready', 'ready']);
   assert.deepEqual(partial.map((row) => row.status), ['needs-work', 'needs-work', 'needs-work']);
   assert.equal(recovered[0].status, 'needs-work');
@@ -524,6 +567,8 @@ test('merge queue withholds cached green and landing for ambiguous or incomplete
   assert.match(partial[0].blockers.join(' '), /ownership.*incomplete/i);
   assert.equal(recovered[0].ownershipState, 'ambiguous');
   assert.match(recovered[0].blockers.join(' '), /ownership.*ambiguous/i);
+  assert.equal(malformedHolds[1].status, 'needs-work');
+  assert.match(malformedHolds[1].blockers.join(' '), /holds unknown/i);
 });
 
 test('publication uses the unique explicit PRs claimant and that owner’s landing hold while the board is cached', (t) => {
@@ -552,6 +597,16 @@ test('publication sees failed and pending same-head reruns before combined statu
   assert.equal(beforeStatus[2].conclusion, 'unknown', 'green runs alone cannot confirm the combined status');
   assert.deepEqual(conclusions(beforeRuns), ['unknown', 'unknown', 'unknown'], 'the previous pass cannot confirm a rerun');
   assert.deepEqual(conclusions(after), ['failure', 'pending', 'success']);
+});
+
+test('group publication samples every PR after the last policy read and preserves request order', (t) => {
+  const { before, after, missing, expired, policyReads } = runScenario(t, 'publication-batch');
+  const state = (rows) => rows.map((row) => row && [row.number, row.owner, row.checks.conclusion]);
+  assert.deepEqual(state(before), [[1, 'alice', 'success'], [2, 'alice', 'success']]);
+  assert.deepEqual(state(after), [[1, 'alice', 'failure'], [2, 'alice', 'success']]);
+  assert.deepEqual(policyReads, { sessions: 1, holds: 1 });
+  assert.deepEqual(state(missing), [[2, 'alice', 'success'], null, [1, 'alice', 'failure']]);
+  assert.deepEqual(expired, [null, null]);
 });
 
 test('HEAD reads the live board backoff without a snapshot body', (t) => {

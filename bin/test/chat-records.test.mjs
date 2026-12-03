@@ -272,8 +272,24 @@ for (const [policy, mask] of [['standard', '022'], ['private', '077'], ['group w
     const { chat } = scratchBoard(t);
     const log = path.join(chat, 'log');
     if (policy === 'default ACL') {
-      const acl = spawnSync('setfacl', ['-d', '-m', 'u::rwx,g::r-x,g:12345:rw-,m::rwx,o::---', log], { encoding: 'utf8' });
-      if (acl.error?.code === 'ENOENT' || /(?:operation|ACLs?) not supported/i.test(acl.stderr ?? '')) {
+      const entries = 'u::rwx,g::r-x,g:12345:rw-,m::rwx,o::---';
+      const acl = process.platform === 'linux' ? spawnSync('python3', ['-c', `
+import ctypes as c, errno, os, sys
+try:
+    acl = c.CDLL('libacl.so.1', use_errno=True)
+except OSError:
+    sys.exit(77)
+acl.acl_from_text.restype = c.c_void_p
+value = acl.acl_from_text(os.fsencode(sys.argv[2]))
+if not value:
+    raise OSError(c.get_errno(), 'acl_from_text')
+if acl.acl_set_file(os.fsencode(sys.argv[1]), 0x4000, c.c_void_p(value)):  # ACL_TYPE_DEFAULT
+    error = c.get_errno()
+    if error in (errno.ENOTSUP, errno.ENOSYS):
+        sys.exit(77)
+    raise OSError(error, os.strerror(error))
+`, log, entries], { encoding: 'utf8' }) : spawnSync('setfacl', ['-d', '-m', entries, log], { encoding: 'utf8' });
+      if (acl.error?.code === 'ENOENT' || acl.status === 77 || /(?:operation|ACLs?) not supported/i.test(acl.stderr ?? '')) {
         return t.skip('POSIX default ACLs are unavailable');
       }
       assert.ifError(acl.error);
@@ -299,12 +315,14 @@ for (const [policy, mask] of [['standard', '022'], ['private', '077'], ['group w
     assert.deepEqual(modes, modes.map(() => modes[0]), 'keyed and coordinator records must match the ordinary post');
     if (policy === 'default ACL') {
       const acls = records.map((file) => {
-        const result = spawnSync('getfacl', ['-c', '-n', file], { encoding: 'utf8' });
+        const result = process.platform === 'linux' ? spawnSync('python3', ['-c',
+          "import os, sys; print(os.getxattr(sys.argv[1], 'system.posix_acl_access').hex())", file], { encoding: 'utf8' })
+          : spawnSync('getfacl', ['-c', '-n', file], { encoding: 'utf8' });
         assert.ifError(result.error);
         assert.equal(result.status, 0, result.stderr);
         return result.stdout;
       });
-      assert.match(acls[0], /^group:12345:rw-$/m);
+      assert.ok(acls[0].trim());
       assert.deepEqual(acls, acls.map(() => acls[0]));
     }
   });

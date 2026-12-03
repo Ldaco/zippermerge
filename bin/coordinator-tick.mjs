@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CHAT_ROOT, HUMAN, PR_REPO } from './config.mjs';
 import { githubAuthenticationFailure, parsePrRateLimitDeadline, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
-import { readLandingHold } from './pr-holds.mjs';
+import { ownershipState, readLandingHold } from './pr-holds.mjs';
 import { checkPrReadiness, dependencySnapshot, loadPrDependencies, PR_REPO_PATTERN, reviewClearanceLookup } from './pr-readiness.mjs';
 
 const run = promisify(execFile);
@@ -46,6 +46,14 @@ function newDeliveryId() {
   return BigInt(`0x${randomUUID().replaceAll('-', '')}`).toString();
 }
 
+function rememberNotice(state, key, text, head) {
+  state.notices[key] = text;
+  if (head) {
+    state.noticeHeads ??= {};
+    state.noticeHeads[key] = head;
+  }
+}
+
 async function restoreDeliveredNotices(state) {
   const pending = Object.entries(state.deliveries);
   if (!pending.length) return;
@@ -65,11 +73,11 @@ async function restoreDeliveredNotices(state) {
     const suffixes = [`_${slug}_${kind}-delivery-${nonce}.md`];
     // In the old format -1 through -9 could also be ordinary same-second posts.
     if (!/^[1-9]$/.test(nonce)) suffixes.push(`_${slug}_${kind}-${nonce}.md`);
-    return { key, id, slug, kind, text, suffixes };
+    return { key, id, slug, kind, text, suffixes, head: delivery.pr?.head ?? delivery.readyFor?.head };
   });
   await saveState(state);
   let lastAppend = 0;
-  for (const { key, id, slug, kind, text, suffixes } of receipts) {
+  for (const { key, id, slug, kind, text, suffixes, head } of receipts) {
     for (const directory of ['log', 'log/archive']) {
       let content;
       try {
@@ -85,7 +93,7 @@ async function restoreDeliveredNotices(state) {
       if (!content.startsWith(`from: ${slug}\nkind: ${kind}\n`) || !content.endsWith(`\n\n${text}\n`)) {
         throw new Error(`board log entry does not match pending notice ${id}`);
       }
-      state.notices[key] = text;
+      rememberNotice(state, key, text, head);
       delete state.deliveries[key];
       lastAppend = Math.max(lastAppend, Date.parse(/^at: (.*)$/m.exec(content)?.[1]) || 0);
       break;
@@ -99,6 +107,7 @@ async function restoreDeliveredNotices(state) {
 
 function forgetNotice(state, key) {
   delete state.notices[key];
+  if (state.noticeHeads) delete state.noticeHeads[key];
   delete state.deliveries[key];
 }
 
@@ -232,15 +241,20 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
     if (result.ok) authenticated = true;
     return result;
   };
-  const owned = new Map(prs.items
-    .filter((pr) => pr && !pr.draft && typeof pr.owner === 'string' && slugPattern.test(pr.owner)
-      && Number.isInteger(pr.number) && pr.number > 0 && pr.number <= 2147483647)
-    .map((pr) => [String(pr.number), pr.owner]));
+  const owned = new Map();
+  const uncertain = new Set();
+  for (const pr of prs.items) {
+    if (!pr || pr.draft || !Number.isInteger(pr.number) || pr.number <= 0 || pr.number > 2147483647) continue;
+    const number = String(pr.number);
+    const assignment = ownershipState(pr);
+    if (assignment === 'assigned' && slugPattern.test(pr.owner)) owned.set(number, pr.owner);
+    if (assignment === 'ambiguous' || assignment === 'incomplete') uncertain.add(number);
+  }
   const activeNotices = new Set(owned.keys());
   const verifiedReviews = new Set();
   for (const [number, owner] of owned) {
     const dependencies = loadPrDependencies();
-    const { ready, line, findings, head, baseRef, ci, hold, authFailure, reviewClearances } = await checkPrReadiness(PR_REPO, number, {
+    const { ready, line, findings, head, baseRef, ci, hold, authFailure, permissionDenied, reviewClearances } = await checkPrReadiness(PR_REPO, number, {
       request, requireCi: Boolean(ciFlag), dependencies,
       landingHold: (baseRef) => readLandingHold(holdsFile, { number, owner, baseRef }),
       hasReviewClearance: reviewClearanceLookup(CHAT_ROOT, state.reviewClearances ?? []),
@@ -256,7 +270,7 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
       exitCode = 1;
       if (!authReported) await authAlert(authFailure);
       authReported = true;
-    } else if (!head && !backingOff && !dashboardUnavailable) {
+    } else if (permissionDenied || (!head && !backingOff && !dashboardUnavailable)) {
       console.error(`coordinator: could not verify ${PR_REPO}#${number}: ${line}`);
       exitCode = 1;
     }
@@ -283,7 +297,8 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
   if (authenticated && !exitCode) forgetNotice(state, 'auth');
   for (const key of new Set([...Object.keys(state.notices), ...Object.keys(state.deliveries)])) {
     const number = key.split(':', 1)[0];
-    if (key === 'queue' || key === 'auth' || activeNotices.has(key) || (owned.has(number) && !verifiedReviews.has(number))) continue;
+    if (key === 'queue' || key === 'auth' || activeNotices.has(key) || uncertain.has(number)
+      || (owned.has(number) && !verifiedReviews.has(number))) continue;
     forgetNotice(state, key);
   }
   return exitCode;
@@ -312,18 +327,23 @@ async function tick(args) {
   };
   const notify = async (key, kind, text, pr = null) => {
     const pending = state.deliveries[key];
-    if (state.notices[key] === text) {
+    const lastHead = state.noticeHeads?.[key];
+    if (state.notices[key] === text && (!lastHead || lastHead === pr?.head)) {
+      // Adopt a verified head for legacy notices that stored only their text.
+      if (!lastHead && pr?.head) rememberNotice(state, key, text, pr.head);
       delete state.deliveries[key];
       return;
     }
     // Recovery retired the old ID before re-evaluation. Rebind an identical
     // message, including legacy pending records, only with the fresh proof.
-    const sameNotice = pending?.text === text && pending.kind === kind && pending.slug === slug;
+    const pendingHead = pending?.pr?.head ?? pending?.readyFor?.head;
+    const sameNotice = pending?.text === text && pending.kind === kind && pending.slug === slug
+      && (!pendingHead || pendingHead === pr?.head);
     const id = sameNotice ? pending.retryId ?? pending.id : newDeliveryId();
     const delivery = { id, slug, kind, text, pr, requireCi: Boolean(ciFlag) };
     state.deliveries[key] = delivery;
     await checkpoint();
-    if (await post(key, delivery)) state.notices[key] = text;
+    if (await post(key, delivery)) rememberNotice(state, key, text, pr?.head);
     else console.log(`coordinator: skipped notice ${key} because it is no longer current`);
     delete state.deliveries[key];
     await checkpoint();

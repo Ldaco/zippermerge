@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { CHAT_ROOT, HUMAN, MIG_DIR, PR_REPO, REPO, canonicalPath } from '../bin/config.mjs';
 import { openPullRequestPages, PR_RATE_LIMIT_BACKOFF_MS, PR_RATE_LIMIT_HEADER, requestPrApi } from '../bin/github-pr-pages.mjs';
 import { ciBlocker, summarizeCi } from '../bin/pr-ci.mjs';
-import { holdFor, readHoldRules } from '../bin/pr-holds.mjs';
+import { explicitPrOwners, parseStatus, prAssignment, readMdNames } from '../bin/pr-assignment.mjs';
+import { holdFor, ownershipBlocker, ownershipState, readHoldRules } from '../bin/pr-holds.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = CHAT_ROOT;
 // Random per-process token embedded in served HTML; required by POST /api/post. Never logged.
@@ -26,11 +27,6 @@ const BOARD_CACHE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const BOARD_CACHE_WRITE_EVERY_MS = 60 * 1000;
 const HOST = '127.0.0.1';
 const FILE_RE = /\.(ts|tsx|mjs|js|json|md|sql)$/i;
-
-async function readMdNames(dir) {
-  const names = await readdir(dir, { withFileTypes: true });
-  return names.filter((d) => d.isFile() && d.name.endsWith('.md')).map((d) => d.name).sort();
-}
 
 function listMd(dir) {
   return readMdNames(dir).catch(() => []);
@@ -48,48 +44,6 @@ function parseKeyValues(text) {
     if (m && !(m[1] in out)) out[m[1].trim()] = m[2].trim();
   }
   return out;
-}
-
-function parseStatus(text) {
-  const lines = text.split('\n');
-  const result = { title: '', updated: '', state: '', fields: {}, order: [] };
-  const first = lines[0] || '';
-  const h = /^#\s*(\S+)(?:\s*\(([^)]*)\))?\s*(.*)$/.exec(first);
-  if (h) {
-    result.headSlug = h[1];
-    result.title = h[2] || '';
-    const rest = h[3] || '';
-    const u = /updated:\s*(\S+)/.exec(rest);
-    const s = /state:\s*(\S+)/.exec(rest);
-    if (u) result.updated = u[1];
-    if (s) result.state = s[1].toLowerCase();
-  }
-  let cur = null;
-  for (const line of lines.slice(1)) {
-    if (!line.trim()) continue;
-    const item = /^\s*-\s+(.*)$/.exec(line);
-    if (item && cur) {
-      cur.items.push(item[1]);
-      continue;
-    }
-    const kv = /^([A-Za-z][A-Za-z0-9 /_-]*?):\s*(.*)$/.exec(line);
-    if (kv) {
-      const key = kv[1].trim();
-      if (!result.fields[key]) {
-        result.fields[key] = { value: kv[2].trim(), items: [] };
-        result.order.push(key);
-      } else if (key === 'PRs') {
-        // Each explicit field starts a new list, even when the previous field ends in prose.
-        result.fields[key].items.push(kv[2].trim());
-      } else {
-        result.fields[key].value += (result.fields[key].value ? ' ' : '') + kv[2].trim();
-      }
-      cur = result.fields[key];
-    } else if (cur) {
-      cur.items.push(line.trim());
-    }
-  }
-  return result;
 }
 
 function extractPaths(line) {
@@ -900,18 +854,6 @@ function schedulePrs(delay) {
 }
 schedulePrs(3000);
 
-// A PRs line can list several references, each followed by a parenthesized status.
-function* prRefsOutsideAnnotations(line) {
-  let depth = 0;
-  for (const token of line.match(/[()]|[^()\s,;]+/g) ?? []) {
-    if (token === '(') depth++;
-    else if (token === ')') {
-      if (!depth) return;
-      depth--;
-    } else if (!depth) yield token;
-  }
-}
-
 function prClaimFields(sessions, previous = new Map()) {
   if (!sessions) return previous;
   const claims = new Map();
@@ -922,42 +864,22 @@ function prClaimFields(sessions, previous = new Map()) {
   return claims;
 }
 
-function explicitPrOwners(claims) {
-  const owners = new Map();
-  for (const [slug, field] of claims) {
-    for (const line of [field.value, ...field.items]) {
-      let afterRef = false;
-      for (const ref of prRefsOutsideAnnotations(line)) {
-        if (afterRef && /^and$/i.test(ref)) {
-          afterRef = false;
-          continue;
-        }
-        const shorthand = ref.replace(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\/?$/i, '$1#$2');
-        const match = /^(?:([\w.-]+\/[\w.-]+))?#([1-9]\d*)$/.exec(shorthand);
-        if (!match) break;
-        afterRef = true;
-        if (match[1] && match[1].toLowerCase() !== PR_REPO.toLowerCase()) continue;
-        const number = Number(match[2]);
-        if (!owners.has(number)) owners.set(number, slug);
-        else if (owners.get(number) !== slug) owners.set(number, null);
-      }
-    }
-  }
-  return owners;
-}
-
-async function publicationPr(number) {
-  // Read the local assignment and hold inputs together. Sample the latest
-  // head and CI evidence after those reads, without another GitHub request.
+async function publicationPrs(numbers) {
+  // Resolve local policy once, then sample every requested head and CI result together.
   const [sessions, rules] = await Promise.all([
     buildSessions(), readHoldRules(MQ_HOLDS_FILE).catch(() => null),
   ]);
-  if (!sessions || sessions.some((session) => session.error)) return null;
-  const pr = prState.items.find((item) => String(item.number) === number);
-  if (!pr || !prState.fetchedAt || prState.inventoryError || Date.now() - prState.at >= PR_EVERY_MS) return null;
-  const owner = explicitPrOwners(prClaimFields(sessions)).get(pr.number) ?? null;
-  const checks = pr.awaitingCheckRuns ? summarizeCi(null, 'unknown') : pr.checks;
-  return { ...pr, owner, checks, hold: rules && holdFor({ ...pr, owner }, rules) };
+  if (!sessions || sessions.some((session) => session.error) || !prState.fetchedAt
+    || prState.inventoryError || Date.now() - prState.at >= PR_EVERY_MS) return numbers.map(() => null);
+  const owners = explicitPrOwners(prClaimFields(sessions), PR_REPO);
+  const inventory = new Map(prState.items.map((pr) => [String(pr.number), pr]));
+  return numbers.map((number) => {
+    const pr = inventory.get(number);
+    if (!pr) return null;
+    const assignment = prAssignment(owners, pr.number, false);
+    const checks = pr.awaitingCheckRuns ? summarizeCi(null, 'unknown') : pr.checks;
+    return { ...pr, ...assignment, checks, hold: rules && holdFor({ ...pr, ...assignment }, rules) };
+  });
 }
 
 function buildPrs(owners, ownershipIncomplete, nowMs) {
@@ -969,7 +891,7 @@ function buildPrs(owners, ownershipIncomplete, nowMs) {
     inventoryError: prState.inventoryError,
     ciError: prState.ciError,
     rateLimited: githubPollingPaused(),
-    items: prState.items.map((p) => ({ ...p, owner: owners.get(p.number) ?? null })),
+    items: prState.items.map((p) => ({ ...p, ...prAssignment(owners, p.number, ownershipIncomplete) })),
   };
 }
 
@@ -982,7 +904,8 @@ function landingRank(s) {
 
 function rankSessions(slugs, lineFor, prs) {
   return slugs.map((slug) => {
-    const mine = prs.items.filter((p) => p.owner === slug).sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
+    const mine = prs.items.filter((p) => p.owner === slug && ownershipState(p, prs.ownershipIncomplete) === 'assigned')
+      .sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
     const p = mine[0] || null;
     return {
       slug, line: lineFor(slug), pr: p ? p.number : null,
@@ -1513,7 +1436,7 @@ async function handlePost(req, res) {
 const MQ_NUDGE_FILE = path.join(ROOT, 'state', 'pr-nudge.json');
 const MQ_HOLDS_FILE = path.join(ROOT, 'state', 'pr-holds.json');
 const MQ_PLAN_FILE = path.join(ROOT, 'state', 'merge-plan.json');
-const MQ_NUDGE_SCRIPT = path.join(ROOT, 'bin', 'pr-nudge.mjs');
+const MQ_NUDGE_SCRIPT = fileURLToPath(new URL('../bin/pr-nudge.mjs', import.meta.url));
 const MQ_NUDGE_EVERY_MS = 5 * MIN;
 const MQ_MERGED_EVERY_MS = 3 * MIN;
 const MQ_PLAN_TTL_MS = 15 * 1000;
@@ -1579,7 +1502,7 @@ function refreshMqNudge() {
   mqNudge.inflight = true;
   let streaming = false;
   const child = execFile(process.execPath, [MQ_NUDGE_SCRIPT],
-    { timeout: 150000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, BOARD_URL: `http://127.0.0.1:${PORT}/api/board` } },
+    { timeout: 150000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, CHAT_DIR: ROOT, BOARD_URL: `http://127.0.0.1:${PORT}/api/board` } },
     (_err, _stdout, stderr) => {
       mqNudge.inflight = false;
       if (!streaming) for (const line of String(stderr || '').split(/\r?\n/)) observeNudgeBackoff(line);
@@ -1610,7 +1533,8 @@ async function mqReadPlan() {
 const MQ_STATUS_RANK = { landing: 0, ready: 1, ci: 2, 'needs-work': 3, stacked: 4, held: 5 };
 const MQ_CI_ONLY_RE = /^(CI still running|GitHub still computing mergeability)/;
 
-async function buildMergeQueue(owners, prItems, locks) {
+async function buildMergeQueue(owners, prs, locks) {
+  const prItems = prs.items;
   const out = mqEmpty(null);
 
   let nudge = null;
@@ -1634,23 +1558,23 @@ async function buildMergeQueue(owners, prItems, locks) {
   out.merged = mqMerged.items
     .filter((p) => Date.parse(p.mergedAt) >= dayStart)
     .sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt))
-    .map((p) => ({ number: p.number, title: p.title, owner: owners.get(p.number) ?? null, base: p.base, mergedAt: p.mergedAt, mergedBy: p.mergedBy, url: p.url }));
+    .map((p) => ({ number: p.number, title: p.title, ...prAssignment(owners, p.number, prs.ownershipIncomplete), base: p.base, mergedAt: p.mergedAt, mergedBy: p.mergedBy, url: p.url }));
 
   const byHead = new Map();
   for (const p of prItems) if (p.headRef) byHead.set(p.headRef, p);
-  let holdRules;
-  try { holdRules = JSON.parse(await readFile(MQ_HOLDS_FILE, 'utf8')); } catch { /* no configured holds */ }
+  const holdRules = await readHoldRules(MQ_HOLDS_FILE).catch(() => null);
   const holds = new Map(prItems.map((p) => [p.number, holdFor(p, holdRules)]));
 
   const riders = new Map();
   const ridingNums = new Set();
   for (const p of prItems) {
+    if (ownershipBlocker(p.ownershipState)) continue;
     const hold = holds.get(p.number);
     const via = hold && /via #(\d+)/.exec(hold);
     if (via && Number(via[1]) !== p.number) {
       const w = Number(via[1]);
       ridingNums.add(p.number);
-      out.riding.push({ number: p.number, title: p.title, owner: p.owner || null, with: w });
+      out.riding.push({ number: p.number, title: p.title, owner: p.owner || null, ownershipState: p.ownershipState, with: w });
       if (!riders.has(w)) riders.set(w, []);
       riders.get(w).push(p.number);
     }
@@ -1668,9 +1592,12 @@ async function buildMergeQueue(owners, prItems, locks) {
     const draft = Boolean(p.draft);
     const hold = holds.get(p.number);
     const cachedHold = r?.blockers?.find((b) => /^hold: /.test(b)) || '';
+    const uncertain = ownershipBlocker(p.ownershipState) || (holdRules ? '' : 'landing holds unknown');
     const current = Boolean(p.sha && p.baseRef) && r?.headSha === p.sha
-      && r.base === p.baseRef && r.draft === draft && cachedHold === hold;
+      && !uncertain && r.base === p.baseRef && r.draft === draft && cachedHold === hold
+      && ownershipState(r) === p.ownershipState && (r.owner ?? null) === p.owner;
     const blockers = current ? [...(r.blockers || [])] : hold ? [hold] : [];
+    if (uncertain) blockers.unshift(uncertain);
     const freshCi = ciBlocker(p.checks);
     const ci = p.checks?.conclusion ?? (current ? r.ci : null);
     if (draft && !blockers.includes('draft')) blockers.push('draft');
@@ -1679,7 +1606,8 @@ async function buildMergeQueue(owners, prItems, locks) {
     const stackedP = byHead.get(p.baseRef);
     const stackedOn = stackedP && stackedP.number !== p.number ? stackedP.number : null;
     let status;
-    if (out.runway.held && out.runway.prs.includes(p.number) && p.owner && p.owner === out.runway.owner) status = 'landing';
+    if (uncertain) status = 'needs-work';
+    else if (out.runway.held && out.runway.prs.includes(p.number) && p.owner && p.owner === out.runway.owner) status = 'landing';
     else if (hold) status = 'held';
     else if (stackedOn) status = 'stacked';
     else if (current && r.ready && !draft && !freshCi) status = 'ready';
@@ -1687,7 +1615,7 @@ async function buildMergeQueue(owners, prItems, locks) {
     else if (!blockers.length && ci === 'pending') status = 'ci';
     else status = 'needs-work';
     items.push({
-      number: p.number, title: p.title, owner: p.owner || null, base: p.baseRef || '', head: p.headRef || '', url: p.url,
+      number: p.number, title: p.title, owner: p.owner || null, ownershipState: p.ownershipState, base: p.baseRef || '', head: p.headRef || '', url: p.url,
       status, blockers, phase: phaseOf.has(p.number) ? phaseOf.get(p.number) : null, stackedOn, riders: riders.get(p.number) || [],
     });
   }
@@ -1760,7 +1688,7 @@ async function board() {
   out.logStats = computeLogStats(idx, nowMs);
   out.timeline = computeTimeline(sessions, locks, nowMs);
   displayedPrClaims = prClaimFields(scanned, displayedPrClaims);
-  const owners = explicitPrOwners(displayedPrClaims);
+  const owners = explicitPrOwners(displayedPrClaims, PR_REPO);
   const ownershipIncomplete = !scanned || sessions.some((session) => session.error);
   out.prs = buildPrs(owners, ownershipIncomplete, nowMs);
   const cfRes = cfCache.peek();
@@ -1769,7 +1697,7 @@ async function board() {
     : { ranAt: null, ageSec: null, gitVersion: null, error: null, pairsTested: 0, genuineCount: 0, viaMainCount: 0, pairs: [], cleanSessionPairs: [] };
   out.caches = { migrations: { ageSec: out.migrations.ageSec }, worktrees: { ageSec: out.worktrees.ageSec }, prs: { ageSec: out.prs.ageSec }, conflicts: { ageSec: out.conflicts.ageSec } };
   out.landingOrder = buildLandingOrder(out.hotFileOverlaps, out.prs, out.conflicts);
-  try { out.mergeQueue = await buildMergeQueue(owners, out.prs.items, locks); } catch (e) { out.mergeQueue = mqEmpty(String((e && e.message) || e).slice(0, 200)); }
+  try { out.mergeQueue = await buildMergeQueue(owners, out.prs, locks); } catch (e) { out.mergeQueue = mqEmpty(String((e && e.message) || e).slice(0, 200)); }
 
   const attention = [];
   // Run rules sequentially. Keep other sections usable and tell the operator
@@ -1963,7 +1891,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/board') {
       if (url.searchParams.has('publication')) {
-        return jsonReply(res, 200, { pr: await publicationPr(url.searchParams.get('publication')) });
+        const numbers = url.searchParams.get('publication').split(',');
+        const prs = await publicationPrs(numbers);
+        return jsonReply(res, 200, numbers.length === 1 ? { pr: prs[0], prs } : { prs });
       }
       // Cold start: answer from the persisted snapshot until the first fresh build completes.
       if (!freshBuilt && staleBoard) {

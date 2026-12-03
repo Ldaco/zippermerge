@@ -9,14 +9,13 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from 'node
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { PR_REPO } from './config.mjs';
+import { CHAT_ROOT, PR_REPO } from './config.mjs';
 import { PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { ciBlocker } from './pr-ci.mjs';
-import { holdFor } from './pr-holds.mjs';
+import { holdFor, ownershipBlocker, ownershipState, readHoldRules } from './pr-holds.mjs';
 import { completeReviewThreads, openPrReviewPages } from './pr-review-pages.mjs';
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CHAT_DIR = path.resolve(HERE, '..');
-const STATE_DIR = path.join(CHAT_DIR, 'state');
+const CHAT_SCRIPT = fileURLToPath(new URL('../chat.sh', import.meta.url)).replaceAll('\\', '/');
+const STATE_DIR = path.join(CHAT_ROOT, 'state');
 const STATE_FILE = path.join(STATE_DIR, 'pr-nudge.json');
 const HOLDS_FILE = path.join(STATE_DIR, 'pr-holds.json');
 const REPO = PR_REPO;
@@ -48,11 +47,16 @@ async function requestNudgePrApi(args) {
   return result;
 }
 
-function run(cmd, args) {
+function postNudge(text, nonce, expectedRows) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
-      resolve({ ok: !err, out: String(stdout || ''), err: String(stderr || err?.message || '') });
+    const args = [CHAT_SCRIPT, 'post', 'chat', 'note', text, '--delivery-id', nonce, '--nudge'];
+    const env = { ...process.env, CHAT_DIR: CHAT_ROOT.replaceAll('\\', '/') };
+    const child = execFile('bash', args, { timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env }, (err, stdout, stderr) => {
+      resolve({ ok: !err, deferred: err?.code === 75, err: String(stderr || err?.message || '') });
     });
+    // A replayed receipt may close stdin before reading the evidence again.
+    child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') resolve({ ok: false, err: error.message }); });
+    child.stdin.end(expectedRows);
   });
 }
 
@@ -142,29 +146,37 @@ async function main() {
     return;
   }
   const prs = ((board.prs && board.prs.items) || []).filter((p) => p && p.number);
+  const initialChecks = new Map(prs.map((pr) => [pr.number, pr.checks]));
   const [infos, threads] = await Promise.all([pool(prs, 3, (p) => mergeInfo(p.number)), threadInfo()]);
   if (rateLimitUntil) return;
   if (dashboardBlocker) {
     console.log(`pr-nudge: skipping because ${dashboardBlocker}`);
     return;
   }
-  let holdRules;
-  try { holdRules = JSON.parse(readFileSync(HOLDS_FILE, 'utf8')); } catch { /* no configured holds */ }
+  const holdRules = await readHoldRules(HOLDS_FILE).catch(() => null);
   const rows = prs.map((p, i) => {
     const m = infos[i] || {};
     const t = threads.get(p.number) || null;
     const base = m.base || p.baseRef || '';
-    const k = classify(p, m, t, holdFor({ ...p, baseRef: base }, holdRules));
+    const state = ownershipState(p, board.prs?.ownershipIncomplete || board.meta?.stale);
+    const policy = ownershipBlocker(state) || (holdRules ? holdFor({ ...p, baseRef: base }, holdRules) : 'landing holds unknown');
+    const k = classify(p, m, t, policy);
     const ci = (p.checks && p.checks.conclusion) || 'none';
-    return { number: p.number, title: String(p.title || '').slice(0, 90), owner: p.owner || null, base, head: p.headRef || '', headSha: p.sha || null, ms: m.ms || null, ci, unresolved: t ? t.unresolved : null, open: m.state !== 'closed' && !m.merged, ...k };
+    return { number: p.number, title: String(p.title || '').slice(0, 90), owner: p.owner || null, ownershipState: state, base, head: p.headRef || '', headSha: p.sha || null, ms: m.ms || null, ci, unresolved: t ? t.unresolved : null, open: m.state !== 'closed' && !m.merged, ...k };
   }).filter((r) => r.open);
   const tag = (r) => `#${r.number}->${r.base}${r.ci === 'none' ? ' (no CI)' : ''}${r.humansStep ? ` (${r.humansStep})` : ''}`;
 
-  let prevPosted;
-  try { prevPosted = JSON.parse(readFileSync(STATE_FILE, 'utf8'))?.posted; } catch { /* start with empty post history */ }
+  let prev;
+  try { prev = JSON.parse(readFileSync(STATE_FILE, 'utf8')); } catch { /* start with empty post history */ }
+  const prevPosted = prev?.posted;
+  const previousRows = new Map();
+  for (const row of Array.isArray(prev?.rows) ? prev.rows : []) {
+    if (Number.isInteger(row?.number)) previousRows.set(row.number, row);
+  }
+  const deferred = new Set();
   const byOwner = new Map();
   for (const r of rows) {
-    const k = r.owner || '(unowned)';
+    const k = r.ownershipState === 'assigned' ? r.owner : '(unowned)';
     if (!byOwner.has(k)) byOwner.set(k, []);
     byOwner.get(k).push(r);
   }
@@ -172,6 +184,7 @@ async function main() {
   const posted = prevPosted && typeof prevPosted === 'object' && !Array.isArray(prevPosted) ? prevPosted : {};
   const summary = [];
   for (const [owner, list] of [...byOwner.entries()].sort()) {
+    const summaryStart = summary.length;
     list.sort((a, b) => a.number - b.number);
     const ready = list.filter((r) => r.ready);
     const toMain = ready.filter((r) => r.base === 'main');
@@ -179,7 +192,7 @@ async function main() {
     summary.push(`${owner}: ${list.length} open, ${ready.length} ready (${toMain.length} into main)`);
     for (const r of notReady) summary.push(`  #${r.number} -> ${r.base}: ${r.blockers.join('; ')}`);
     if (ready.length) summary.push(`  ready: ${ready.map(tag).join(' ')}`);
-    if (!POST || owner === '(unowned)') continue;
+    if (!POST || owner === '(unowned)' || !holdRules) continue;
     const sig = notReady.map((r) => `${r.number}:${r.blockers.join('|')}`).join(',') + `/ready:${ready.map((r) => r.number).join(',')}`;
     const last = posted[owner] || {};
     const stale = !last.at || (nowMs - last.at) / 60000 >= REPOST_MIN;
@@ -193,8 +206,23 @@ async function main() {
     lines.push('Fix the top group first. Reply to threads; resolving and squashing wait for the owner\'s own word (rule 4).');
     const text = lines.slice(0, 10).join('\n');
     // Git Bash occasionally fails to fork or hits a file lock; retry once after a short pause.
-    let r = await run('bash', [path.join(CHAT_DIR, 'chat.sh'), 'post', 'chat', 'note', text]);
-    if (!r.ok) { await new Promise((ok) => setTimeout(ok, 3000)); r = await run('bash', [path.join(CHAT_DIR, 'chat.sh'), 'post', 'chat', 'note', text]); }
+    const expectedRows = JSON.stringify(list.map((row) => ({
+      number: row.number, owner, head: row.headSha, baseRef: row.base, draft: row.draft,
+      hold: row.blockers.find((blocker) => blocker.startsWith('hold: ')) || '',
+      ci: row.ci, ciBlocker: ciBlocker(initialChecks.get(row.number))?.text ?? null, ready: Boolean(row.ready),
+    })));
+    const nonce = BigInt('0x' + randomUUID().replaceAll('-', '')).toString();
+    let r = await postNudge(text, nonce, expectedRows);
+    if (!r.ok && !r.deferred) {
+      await new Promise((ok) => setTimeout(ok, 3000));
+      r = await postNudge(text, nonce, expectedRows);
+    }
+    if (r.deferred) {
+      for (const row of list) deferred.add(row.number);
+      summary.splice(summaryStart);
+      summary.push(`${owner}: note deferred because the publication snapshot could not confirm the queued readiness`);
+      continue;
+    }
     if (r.ok) posted[owner] = { at: nowMs, sig };
     const errTail = r.err.trim().split('\n').filter(Boolean).slice(-2).join(' / ').slice(-240);
     summary.push(`  -> ${r.ok ? 'posted' : `post failed after retry: ${errTail}`}`);
@@ -202,12 +230,13 @@ async function main() {
   mkdirSync(STATE_DIR, { recursive: true });
   const tmp = `${STATE_FILE}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify({ at: new Date(nowMs).toISOString(), rows, posted }, null, 2));
+    const savedRows = rows.flatMap((row) => deferred.has(row.number) ? (previousRows.get(row.number) || []) : row);
+    writeFileSync(tmp, JSON.stringify({ at: new Date(nowMs).toISOString(), rows: savedRows, posted }, null, 2));
     renameSync(tmp, STATE_FILE);
   } finally {
     rmSync(tmp, { force: true });
   }
-  const total = rows.length, readyN = rows.filter((r) => r.ready).length;
+  const total = rows.length, readyN = rows.filter((r) => r.ready && !deferred.has(r.number)).length;
   console.log(`pr-nudge ${new Date(nowMs).toISOString()}: ${readyN}/${total} open PRs ready to squash`);
   console.log(summary.join('\n'));
 }

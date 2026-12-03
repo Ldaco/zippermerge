@@ -3,6 +3,8 @@ import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { CHAT_ROOT, PR_REPO } from './config.mjs';
 import { connectionPages, queryRepository } from './github-pr-pages.mjs';
+import { prAssignment, readPrOwners } from './pr-assignment.mjs';
+import { ownershipBlocker, readLandingHold } from './pr-holds.mjs';
 
 export const PR_REPO_PATTERN = /^[a-z0-9_-]+\/[a-z0-9_.-]+$/i;
 const USAGE = 'Usage: node bin/pr-ready.mjs [--require-ci] [owner/repo] <pr> [<pr>...]';
@@ -170,13 +172,13 @@ async function summarizeReviews(reviewPages, head, prAuthor, history) {
       const body = review.body.trim();
       const { verdict, reviewedHead } = reviewHeadline(body);
       const commit = review.commit?.oid;
-      const currentHead = commit === head;
-      const clearanceComment = state === 'COMMENTED' && (verdict === 'approve' || verdict === 'no findings');
+      // A Codex headline can identify a different commit than GitHub attached.
+      // Agreement is required for clearance, review credit, and approving a change request.
       const matchesHeadline = reviewedHead === undefined || reviewedHead.toLowerCase() === commit?.toLowerCase();
+      const currentHead = commit === head && matchesHeadline;
+      const clearanceComment = state === 'COMMENTED' && (verdict === 'approve' || verdict === 'no findings');
       const submittedAt = Date.parse(review.submittedAt);
-      const clearsFindings = reviewer && commit && (
-        state === 'APPROVED' || (clearanceComment && matchesHeadline)
-      );
+      const clearsFindings = reviewer && commit && matchesHeadline && (state === 'APPROVED' || clearanceComment);
       if (verdict === 'findings') {
         if (!review.id || !review.url || !Number.isFinite(submittedAt)) {
           throw new Error('GitHub returned incomplete review findings data');
@@ -194,13 +196,12 @@ async function summarizeReviews(reviewPages, head, prAuthor, history) {
         if (state === 'CHANGES_REQUESTED') changesRequestedBy.add('unknown reviewer');
         continue;
       }
-      const eligibleBody = body && (!clearanceComment || matchesHeadline);
       if (currentHead && state !== 'CHANGES_REQUESTED' && verdict !== 'findings') {
-        if (eligibleBody) bodyReviews++;
+        if (body) bodyReviews++;
         else inlineCandidates.add(review.id);
       }
       // A push or a comment doesn't supersede a reviewer's change request.
-      if (state === 'COMMENTED') continue;
+      if (state === 'COMMENTED' || (state === 'APPROVED' && !matchesHeadline)) continue;
       if (!Number.isFinite(submittedAt)) throw new Error(`GitHub returned no submission time for a review by ${login}`);
       const previous = decisions.get(reviewer);
       if (!previous || submittedAt > previous.submittedAt || (submittedAt === previous.submittedAt && state === 'CHANGES_REQUESTED')) {
@@ -287,6 +288,7 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
   let ci = null;
   let hold;
   let authFailure = null;
+  let permissionDenied = false;
   try {
     const evidence = await readReviewEvidence(repo, number, request, hasReviewClearance);
     head = evidence.head;
@@ -298,8 +300,14 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
     blockers.push(...reasons);
     for (const dependency of dependencies.byPr.get(ref.toLowerCase()) ?? []) {
       const [dependencyRepo, dependencyNumber] = dependency.split('#');
-      const dependencyPr = await fetchPullRequest(dependencyRepo, dependencyNumber, MERGED_QUERY, null, request);
-      if (dependencyPr.merged !== true) blockers.push(`waits for ${dependency} to merge`);
+      try {
+        const dependencyPr = await fetchPullRequest(dependencyRepo, dependencyNumber, MERGED_QUERY, null, request);
+        if (dependencyPr.merged !== true) blockers.push(`waits for ${dependency} to merge`);
+      } catch (error) {
+        if (!error?.permissionDenied) throw error;
+        permissionDenied = true;
+        blockers.push(`cannot check ${dependency}: ${errorReason(error)}`);
+      }
     }
     if (landingHold) {
       hold = null; // Distinguish an unreadable rule file from an earlier check failing.
@@ -314,13 +322,22 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
     }
   } catch (error) {
     authFailure = error?.authFailure ?? null;
+    permissionDenied ||= Boolean(error?.permissionDenied);
     if (error instanceof PrHeadChangedError) {
       findings = null;
       reviewClearances = [];
     }
     blockers.push(errorReason(error));
   }
-  return { ready: false, head, baseRef, ci, hold, authFailure, line: `NOT READY ${ref} - ${blockers.join('; ')}`, findings, reviewClearances };
+  return { ready: false, head, baseRef, ci, hold, authFailure, permissionDenied, line: `NOT READY ${ref} - ${blockers.join('; ')}`, findings, reviewClearances };
+}
+
+async function cliLandingHold(chatRoot, repo, number, baseRef) {
+  const owners = await readPrOwners(chatRoot, repo);
+  const assignment = prAssignment(owners, Number(number), false);
+  const blocker = ownershipBlocker(assignment.ownershipState);
+  if (blocker) return blocker;
+  return readLandingHold(path.join(chatRoot, 'state', 'pr-holds.json'), { number, owner: assignment.owner, baseRef });
 }
 
 export async function runPrReady(args, {
@@ -338,11 +355,15 @@ export async function runPrReady(args, {
   }
 
   const dependencies = loadPrDependencies(chatRoot);
+  const boardRepo = target.toLowerCase() === repo.toLowerCase();
   let exitCode = 0;
   for (const number of numbers) {
     const verdict = dependencies.error
       ? { ready: false, line: `NOT READY ${target}#${number} - ${dependencies.error}` }
-      : await checkPrReadiness(target, number, { request, requireCi, dependencies, hasReviewClearance: reviewClearanceLookup(chatRoot) });
+      : await checkPrReadiness(target, number, {
+        request, requireCi, dependencies, hasReviewClearance: reviewClearanceLookup(chatRoot),
+        landingHold: boardRepo ? (baseRef) => cliLandingHold(chatRoot, repo, number, baseRef) : undefined,
+      });
     stdout(verdict.line);
     if (!verdict.ready) exitCode = 1;
   }

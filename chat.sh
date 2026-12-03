@@ -402,9 +402,13 @@ ensure_dirs() {
 }
 
 publish_delivery() (
-  local slug=$1 kind=$2 body=$3 delivery=$4 extra=$5 key=$6 file="" candidate s at tmp nonce directory suffix receipt_fd
+  local slug=$1 kind=$2 body=$3 delivery=$4 extra=$5 key=$6 file="" candidate s at prepared_dir tmp nonce directory suffix receipt_fd
   [[ "$delivery" =~ ^([0-9]{8}T[0-9]{6}Z-)?([0-9]{1,39})$ ]] || die "invalid log delivery ID"
   nonce=${BASH_REMATCH[2]}
+  local nudge_snapshot=""
+  # Receive the complete request before taking the gate. A stalled input pipe
+  # must not block checkpoints or other publishers.
+  if [ "$key" = --nudge ]; then nudge_snapshot=$(cat); fi
   # Keep the ID check and append together, including across a restart.
   lock_gate log-publication
   local suffixes=("-delivery-$nonce")
@@ -433,8 +437,11 @@ publish_delivery() (
     file="$D/log/${s}_${slug}_${kind}-delivery-${nonce}.md"
   fi
   at="${s:0:4}-${s:4:2}-${s:6:2}T${s:9:2}:${s:11:2}:${s:13:2}Z"
-  tmp=$(mktemp "$D/log/.post.XXXXXX") || die "could not prepare log entry"
-  trap 'rm -f -- "$tmp"' EXIT
+  # The private directory inherits the log's default ACL. Create its record
+  # with the caller's ordinary file permissions before linking it into the log.
+  prepared_dir=$(umask 077; mktemp -d "$D/log/.post.XXXXXX") || die "could not prepare log entry"
+  tmp="$prepared_dir/.post.record"
+  trap 'rm -f -- "$tmp"; rmdir -- "$prepared_dir"' EXIT
   printf '%s\n' "from: $slug
 kind: $kind
 at: $at${extra}
@@ -442,6 +449,8 @@ at: $at${extra}
 $body" > "$tmp" || die "could not write prepared log entry"
   if [ -n "${receipt_fd:-}" ]; then
     cmp -s -- "$tmp" - <&"$receipt_fd" || die "could not publish log delivery ${file##*/}"
+  elif [ "$key" = --nudge ]; then
+    CHAT_DIR="$D" node "$HERE/bin/coordinator-publication.mjs" --nudge "$delivery" "$tmp" "$file" <<< "$nudge_snapshot" || return "$?"
   elif [ -n "$key" ]; then
     CHAT_DIR="$D" node "$HERE/bin/coordinator-publication.mjs" "$key" "$delivery" "$tmp" "$file" || return "$?"
   else
@@ -662,11 +671,17 @@ case $cmd in
     if [ $# -eq 3 ]; then
       do_post "$1" "$2" "$3"
     else
-      [[ ( $# -eq 5 || $# -eq 7 ) && "$4" = --delivery-id && -n "$5" ]] || die "expected --delivery-id <id>"
-      if [ $# -eq 7 ]; then
-        [[ "$6" = --coordinator-key && -n "$7" ]] || die "expected --coordinator-key <key>"
+      [[ $# -ge 5 && $# -le 7 && "$4" = --delivery-id && -n "$5" ]] || die "expected --delivery-id <id>"
+      key=""
+      if [ $# -eq 6 ]; then
+        [[ "$6" = --nudge && "$1" = chat && "$2" = note ]] || die "invalid nudge publication"
+        key=--nudge
       fi
-      do_post "$1" "$2" "$3" '' "$5" "${7:-}"
+      if [ $# -eq 7 ]; then
+        [[ "$6" = --coordinator-key && -n "$7" && "$7" != --nudge ]] || die "expected --coordinator-key <key>"
+        key=$7
+      fi
+      do_post "$1" "$2" "$3" '' "$5" "$key"
     fi
     ;;
 
