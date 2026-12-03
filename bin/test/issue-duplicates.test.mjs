@@ -99,11 +99,19 @@ function fixture(t, issues, comments = {}, { files = rootFiles, treeStatus = 'co
         assert.equal(params.get('per_page'), '100');
         const page = Number(params.get('page') ?? 1);
         const slurp = args.includes('--slurp');
-        assert.deepEqual(args.slice(1), slurp ? ['--paginate', '--slurp'] : []);
+        const projection = resource === endpoint
+          ? 'map({number, state, body: (.body // "")[:65537], isPullRequest: has("pull_request")})'
+          : 'map((.body // "")[:65537] | if length > 65536 then null else . end)';
+        assert.deepEqual(args.slice(1), slurp ? ['--paginate', '--slurp'] : ['--jq', projection]);
         data.pages.push([resource, slurp ? 'all' : page]);
         writeFileSync(state, JSON.stringify(data));
         const items = pages.flat();
-        const response = slurp ? pages : items.slice((page - 1) * 100, page * 100);
+        const batch = items.slice((page - 1) * 100, page * 100);
+        const response = slurp ? pages : batch.map(row => {
+          const characters = Array.from(row.body ?? '').slice(0, 65_537);
+          if (resource !== endpoint) return characters.length > 65_536 ? null : characters.join('');
+          return { number: row.number, state: row.state, body: characters.join(''), isPullRequest: 'pull_request' in row };
+        });
         if (resource === endpoint && ${JSON.stringify(bodyLength)} > 0) {
           // A real child's stdout exercises the exact maxBuffer the CLI passes to gh.
           return execFile(process.execPath, [${JSON.stringify(emitter)}], {
@@ -165,7 +173,7 @@ test('finds #9 and #20 by file and symbol across open-issue pages', (t) => {
   assert.deepEqual(posts(), []);
 });
 
-test('scans nine pages larger in aggregate than the gh stdout buffer', (t) => {
+test('scans nine pages larger in aggregate than the former 32 MiB gh stdout limit', (t) => {
   const bodyLength = 40_000;
   const pageCount = 9;
   const pageSize = 100;
@@ -185,6 +193,28 @@ test('scans nine pages larger in aggregate than the gh stdout buffer', (t) => {
   assert.deepEqual(posts(), [{ number: 900, body: 'possible duplicate of #1' }]);
   const requested = pages().filter(([resource]) => resource === `repos/${repo}/issues`).map(([, page]) => page);
   assert.deepEqual(requested, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+});
+
+test('reads the last supported Unicode character and bounds parsing of an oversized report', (t) => {
+  const limit = 65_536;
+  const lastMarker = '\n<!-- zm-fp: worker.mjs:edge:last-character -->';
+  const bodyAtLimit = '🧵'.repeat(limit - lastMarker.length) + lastMarker;
+  const earlyMarker = '<!-- zm-fp: worker.mjs:prefix:in-range -->\n';
+  const oversized = earlyMarker + 'x'.repeat(limit - earlyMarker.length) + '\n<!-- zm-fp: worker.mjs:past:out-of-range -->';
+  const { run, posts } = fixture(t, [[
+    issue(1, 'worker.mjs:edge:old'), issue(2, 'worker.mjs:prefix:old'), issue(3, 'worker.mjs:past:old'),
+    issue(4, '', { body: bodyAtLimit }), issue(5, '', { body: oversized }),
+  ]]);
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+    '#4 possible duplicate of #1 (worker.mjs:edge)',
+    '#5 possible duplicate of #2 (worker.mjs:prefix)',
+  ]);
+  assert.deepEqual(posts(), [
+    { number: 4, body: 'possible duplicate of #1' },
+    { number: 5, body: 'possible duplicate of #2' },
+  ]);
 });
 
 test('finds #103 and #109 through a shared symbol in grouped fingerprints', (t) => {
@@ -216,11 +246,20 @@ for (const [path, symbol] of [
     const { run, posts } = fixture(t, [[
       issue(1, `${path}:${symbol}:first`),
       issue(2, '', { body: `## Where\n\`${symbol}\` in \`${path}:15\`.` }),
+      issue(3, `${path}:${symbol}:different-detail`),
     ]]);
     const result = run('--comment');
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), `#2 possible duplicate of #1 (${path}:${symbol})`);
-    assert.deepEqual(posts(), [{ number: 2, body: 'possible duplicate of #1' }]);
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+      `#2 possible duplicate of #1 (${path}:${symbol})`,
+      `#3 possible duplicate of #1 (${path}:${symbol})`,
+      `#3 possible duplicate of #2 (${path}:${symbol})`,
+    ]);
+    assert.deepEqual(posts(), [
+      { number: 2, body: 'possible duplicate of #1' },
+      { number: 3, body: 'possible duplicate of #1' },
+      { number: 3, body: 'possible duplicate of #2' },
+    ]);
   });
 }
 
@@ -809,4 +848,12 @@ test('posts missing pair comments and skips comments from previous scans', (t) =
   ]);
   const requested = pages().filter(([resource]) => resource.endsWith('/25/comments')).map(([, page]) => page);
   assert.deepEqual(requested, [1, 2, 1, 2]);
+});
+
+test('an oversized comment beginning with a duplicate notice does not suppress a new notice', (t) => {
+  const oversized = 'possible duplicate of #9'.padEnd(65_537) + 'with a different outcome';
+  const { run, posts } = fixture(t, [[markerSkips, suffixOrder]], { 20: [[{ body: oversized }]] });
+  const result = run('--comment');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(posts(), [{ number: 20, body: 'possible duplicate of #9' }]);
 });
