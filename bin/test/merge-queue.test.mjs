@@ -15,11 +15,12 @@ const literalBackslash = 'literal\\backslash.mjs';
 const ciPrs = new Set([42, 57, 58, 59, 60, 61, 62]);
 const drafts = new Set([43, 66]);
 const updatedAt = (number) => number === 42 ? '2026-01-02T00:00:00Z' : '2026-01-01T00:00:00Z';
-const priorPrs = [65, 66, 67, 70, 71, 72, 74, 75, 76, 77, 78, 79];
+const priorPrs = [55, 56, 57, 58, 59, 60, 65, 66, 67, 70, 71, 72, 74, 75, 76, 77, 78, 79];
+const priorRevision = (number) => number === 55 ? '2025-12-31T23:59:00Z' : updatedAt(number);
 const priorHead = (number) => number === 65 ? 'previous-65' : String(number);
 const priorBase = (number) => [70, 72, 74, 75, 76, 77, 78].includes(number) ? 'release' : 'main';
 const liveBase = (number) => [71, 72, 75, 78, 79].includes(number) ? 'release' : 'main';
-const holdOwner = { 74: 'rider', 75: 'rider', 76: 'rider', 77: 'hold', 78: 'rider', 79: 'rider' };
+const priorOwners = { 57: 'stale', 58: 'legacy', 59: 'partial', 60: 'broken', 74: 'rider', 75: 'rider', 76: 'rider', 77: 'hold', 78: 'rider', 79: 'rider' };
 const holds = {
   byNumber: { 44: 'lands via #42', 45: 'lands via #123456', 76: 'lands via #123456' },
   byOwnerNonMainBase: { rider: 'lands via #42', hold: 'wait for release' },
@@ -30,12 +31,16 @@ const holds = {
 // simulated failed trial run against the real scratch repo.
 if (process.env.ZM_TEST_FAKE_GH === '1') {
   if (process.env.ZM_TEST_SCENARIO === 'prior-readiness') {
-    globalThis.fetch = async () => ({ json: async () => ({ prs: { items: priorPrs.map((number) => ({
-      number, owner: holdOwner[number], sha: priorHead(number), baseRef: priorBase(number), draft: false, checks: { conclusion: 'none' },
+    globalThis.fetch = async () => ({ json: async () => ({ prs: { inventoryStatus: 200, items: priorPrs.map((number) => ({
+      number, owner: priorOwners[number], sha: priorHead(number), updatedAt: priorRevision(number), baseRef: priorBase(number), draft: false,
+      inventoryObservedAt: Date.now(),
+      checks: { conclusion: ciPrs.has(number) ? 'success' : 'none' },
     })) } }) });
   }
   const execFile = childProcess.execFile;
   childProcess.execFile = (cmd, args, opts, cb) => {
+    // This fixture drives the nudge directly at the two readiness checkpoints.
+    if (cmd === process.execPath && args[0]?.endsWith('pr-nudge.mjs')) return queueMicrotask(() => cb(null, '', ''));
     if (cmd === 'git' && args.includes('merge-tree') && args.includes('refs/heads/broken') && args.includes('refs/heads/alice')) {
       const err = Object.assign(new Error('timed out'), { killed: true });
       return queueMicrotask(() => cb(err, '', ''));
@@ -113,7 +118,7 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
     const stopped = childProcess.spawnSync('git', ['-C', rebasing, 'rebase', 'wren'], { encoding: 'utf8' });
     assert.equal(stopped.status, 1, stopped.stderr);
     await writeFile(path.join(chat, 'locks', 'main-freeze.md'), 'owner: alice\nwhy: landing #42 and #123456\n');
-    await Promise.all(['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'config.mjs'].map((file) =>
+    await Promise.all(['pr-nudge.mjs', 'pr-review-pages.mjs', 'github-pr-pages.mjs', 'pr-ci.mjs', 'pr-holds.mjs', 'board-state.mjs', 'config.mjs'].map((file) =>
       copyFile(new URL(`../${file}`, import.meta.url), path.join(nudge, 'bin', file))));
 
     const port = await freePort();
@@ -133,9 +138,8 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
       return child;
     };
     const nudgeScript = path.join(nudge, 'bin', 'pr-nudge.mjs');
-    const nudgeState = path.join(nudge, 'state', 'pr-nudge.json');
-    await mkdir(path.dirname(nudgeState), { recursive: true });
-    await Promise.all([chat, nudge].map((root) => writeFile(path.join(root, 'state', 'pr-holds.json'), JSON.stringify(holds))));
+    const nudgeState = path.join(chat, 'state', 'pr-nudge.json');
+    await writeFile(path.join(chat, 'state', 'pr-holds.json'), JSON.stringify(holds));
     assert.deepEqual(await once(launch({ ZM_TEST_SCENARIO: 'prior-readiness' }, nudgeScript), 'exit'), [0, null]);
     const prior = JSON.parse(await readFile(nudgeState, 'utf8'));
     assert.deepEqual(prior.rows.map((row) => [row.number, row.base, row.ready]),
@@ -143,10 +147,9 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
     assert.ok(prior.rows.find((row) => row.number === 74).blockers.includes('hold: lands via #42'));
     assert.ok(prior.rows.find((row) => row.number === 77).blockers.includes('hold: wait for release'));
     await writeFile(path.join(chat, 'state', 'pr-nudge.json'), JSON.stringify({ rows: [
-      ...prior.rows,
+      ...prior.rows.map((row) => row.number === 56 ? { ...row, reviewUpdatedAt: undefined } : row),
       { number: 44, blockers: ['hold: lands via #42'] },
       { number: 45, blockers: ['hold: lands via #123456'] },
-      ...[57, 58, 59, 60].map((number) => ({ number, headSha: String(number), base: 'main', draft: false, ready: true, ci: 'success', blockers: [] })),
       { number: 68, ready: true, ci: 'none', blockers: [] },
       { number: 73, headSha: '73', draft: false, ready: true, ci: 'none', blockers: [] },
     ] }));
@@ -227,6 +230,11 @@ if (process.env.ZM_TEST_FAKE_GH === '1') {
         return [base, status];
       }), [['main', 'needs-work'], ['release', 'needs-work'], ['release', 'ready'], ['main', 'needs-work']]);
       for (const number of [70, 71, 73]) assert.ok(queue.get(number).blockers.includes('readiness not computed yet'));
+    });
+    await t.test('cached READY requires a matching review revision on the same head', () => {
+      const queue = new Map(board.mergeQueue.queue.map((row) => [row.number, row]));
+      assert.deepEqual([55, 56, 67].map((number) => queue.get(number).status), ['needs-work', 'needs-work', 'ready']);
+      assert.equal(prior.rows.find((r) => r.number === 55).reviewUpdatedAt, priorRevision(55));
     });
     await t.test('retargets recompute both riders and held blockers from current policy', () => {
       const queue = new Map(board.mergeQueue.queue.map((row) => [row.number, row]));
@@ -318,8 +326,10 @@ function fakeGh(args) {
       return { data: { repository: { pullRequests: { nodes, pageInfo } } } };
     }
     const cursor = args.includes('endCursor=more');
+    const prior = process.env.ZM_TEST_SCENARIO === 'prior-readiness';
     const nodes = (cursor ? numbers.slice(60) : numbers.slice(0, 60)).map((number) => ({
-      number, reviewDecision: null, reviewThreads: {
+      number, headRefOid: prior ? priorHead(number) : String(number), updatedAt: prior ? priorRevision(number) : updatedAt(number),
+      reviewDecision: null, reviewThreads: {
         pageInfo: { hasNextPage: false },
         nodes: number === 123456 ? [{ isResolved: false, comments: { totalCount: 1, nodes: [{ author: { login: 'reviewer' } }] }, last: { nodes: [{ author: { login: 'reviewer' } }] } }] : [],
       },

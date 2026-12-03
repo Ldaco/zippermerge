@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -70,3 +70,51 @@ test('new reads and marks dashboard posts from the configured mixed-case human s
   assert.equal(readFileSync(marker, 'utf8').trim(), post);
   assert.match(read(), /NOTHING NEW/);
 });
+
+for (const creatorMask of ['022', '077']) {
+  test(`a shared board reader and keyed publisher can lock a gate created under umask ${creatorMask}`, (t) => {
+    if (process.platform !== 'linux') return t.skip('POSIX account and permission fixture');
+    const { chat } = fixture(t);
+    const root = path.dirname(chat);
+    const helper = path.join(root, 'chat.sh');
+    copyFileSync(script, helper);
+    const bin = path.join(root, 'bin');
+    mkdirSync(bin);
+    chmodSync(bin, 0o755);
+    const append = path.join(bin, 'publish-log-record.mjs');
+    copyFileSync(new URL('../publish-log-record.mjs', import.meta.url), append);
+    chmodSync(append, 0o644);
+    chmodSync(root, 0o711);
+    chmodSync(chat, 0o755);
+    chmodSync(helper, 0o644);
+    const vars = [`CHAT_DIR=${chat}`, `ZM_REPO=${chat}`, 'ZM_HUMAN=human'];
+    const first = (mask, ...args) => {
+      const result = spawnSync('env', [...vars, 'bash', '-c', 'umask "$1"; shift; exec bash "$0" "$@"', helper, mask, ...args], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.error?.message || result.stderr);
+    };
+    first('022', 'post', 'first', 'note', 'first account receipt');
+    first(creatorMask, 'new', 'first');
+    const gate = path.join(chat, 'locks', '.log-publication.change.lock');
+    assert.equal(statSync(gate).mode & 0o777, 0o644);
+    for (const directory of ['locks', 'log', '.lastread']) chmodSync(path.join(chat, directory), 0o1777);
+
+    // Hosted Linux can run another UID. An unprivileged local runner exercises
+    // the same read-only open by removing write access from its own gate.
+    const rootUser = process.getuid() === 0;
+    const sudo = !rootUser && spawnSync('sudo', ['-n', '-u', 'nobody', 'true']).status === 0;
+    if (!rootUser && !sudo) chmodSync(gate, 0o444);
+    const second = (...args) => {
+      const command = ['env', ...vars, 'bash', helper, ...args];
+      if (sudo) command.unshift('sudo', '-n', '-u', 'nobody');
+      const result = spawnSync(command[0], command.slice(1), {
+        encoding: 'utf8', ...(rootUser && { uid: 65534, gid: 65534 }),
+      });
+      assert.equal(result.status, 0, result.error?.message || result.stderr);
+      return result.stdout;
+    };
+    assert.match(second('post', 'second', 'note', 'ordinary post'), /POSTED/);
+    assert.match(second('new', 'second'), /first account receipt/);
+    assert.match(second('post', 'second', 'note', 'keyed post', '--delivery-id', '42'), /POSTED/);
+    assert.match(second('new', 'second'), /NOTHING NEW/);
+  });
+}

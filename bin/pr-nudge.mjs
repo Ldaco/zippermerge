@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // pr-nudge: per-PR merge readiness for every open PR the dashboard knows about, grouped by owning session.
-// Reads the dashboard's /api/board (PR list, owners, CI), adds GitHub's mergeable_state per PR over REST
-// (one GET per PR, no GraphQL), writes state/pr-nudge.json, and prints a summary.
+// Combines the dashboard's PR owners and CI with GitHub merge state and paginated review threads,
+// writes state/pr-nudge.json, and prints a summary.
 // With --post it also posts one note per session whose blocker list changed (or every 60 min), via chat.sh.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -9,14 +9,13 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from 'node
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { PR_REPO } from './config.mjs';
-import { PR_RATE_LIMIT_HEADER, requestPrApi } from './github-pr-pages.mjs';
+import { CHAT_ROOT, PR_REPO } from './config.mjs';
+import { freshPrInventory, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { ciBlocker } from './pr-ci.mjs';
-import { holdFor } from './pr-holds.mjs';
-import { completeReviewThreads, openPrReviewPages } from './pr-review-pages.mjs';
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CHAT_DIR = path.resolve(HERE, '..');
-const STATE_DIR = path.join(CHAT_DIR, 'state');
+import { holdFor, ownershipBlocker, ownershipState, readHoldRules } from './pr-holds.mjs';
+import { completeReviewThreads, openPrReviewPages, sameReviewRevision } from './pr-review-pages.mjs';
+const CHAT_SCRIPT = fileURLToPath(new URL('../chat.sh', import.meta.url)).replaceAll('\\', '/');
+const STATE_DIR = path.join(CHAT_ROOT, 'state');
 const STATE_FILE = path.join(STATE_DIR, 'pr-nudge.json');
 const HOLDS_FILE = path.join(STATE_DIR, 'pr-holds.json');
 const REPO = PR_REPO;
@@ -29,12 +28,9 @@ let checkDashboardBackoff = false;
 let dashboardBlocker = '';
 
 async function dashboardBackoffReason() {
-  try {
-    const res = await fetch(BOARD_URL, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
-    const deadline = res.headers.get(PR_RATE_LIMIT_HEADER);
-    if (res.ok && /^\d+$/.test(deadline ?? '')) return deadline === '0' ? '' : 'dashboard is in GitHub rate-limit backoff';
-  } catch { /* no current rate-limit status */ }
-  return 'dashboard backoff status is unavailable';
+  const deadline = await readDashboardPrRateLimit(BOARD_URL);
+  if (deadline === null) return 'dashboard backoff status is unavailable';
+  return deadline > Date.now() ? 'dashboard is in GitHub rate-limit backoff' : '';
 }
 
 async function requestNudgePrApi(args) {
@@ -51,11 +47,16 @@ async function requestNudgePrApi(args) {
   return result;
 }
 
-function run(cmd, args) {
+function postNudge(text, nonce, expectedRows) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
-      resolve({ ok: !err, out: String(stdout || ''), err: String(stderr || err?.message || '') });
+    const args = [CHAT_SCRIPT, 'post', 'chat', 'note', text, '--delivery-id', nonce, '--nudge'];
+    const env = { ...process.env, CHAT_DIR: CHAT_ROOT.replaceAll('\\', '/') };
+    const child = execFile('bash', args, { timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env }, (err, stdout, stderr) => {
+      resolve({ ok: !err, deferred: err?.code === 75, err: String(stderr || err?.message || '') });
     });
+    // A replayed receipt may close stdin before reading the evidence again.
+    child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') resolve({ ok: false, err: error.message }); });
+    child.stdin.end(expectedRows);
   });
 }
 
@@ -74,18 +75,28 @@ async function threadInfo() {
       for (const n of nodes) {
         if (n.reviewDecision === undefined) continue;
         try {
-          const threads = await completeReviewThreads(REPO, n.number, n.reviewThreads, requestNudgePrApi);
+          const threads = await completeReviewThreads(REPO, n.number, n.reviewThreads, requestNudgePrApi, n);
+          if (threads.some((thread) => typeof thread.isResolved !== 'boolean')) continue;
           const open = threads.filter((t) => !t.isResolved);
           const unanswered = open.filter((t) => {
+            const count = t.comments?.totalCount;
+            if (!Number.isSafeInteger(count) || count < 1) throw new Error('incomplete thread comment count');
+            if (count === 1) return true;
             const first = t.comments.nodes[0]?.author?.login;
             const last = t.last.nodes[0]?.author?.login;
-            return t.comments.totalCount < 2 || last === first;
+            if (!first || !last) throw new Error('incomplete thread authors');
+            return last === first;
           }).length;
-          map.set(n.number, { unresolved: open.length, unanswered, awaitingResolve: open.length - unanswered, decision: n.reviewDecision || null });
+          map.set(n.number, { head: n.headRefOid, updatedAt: n.updatedAt, decision: n.reviewDecision,
+            unresolved: open.length, unanswered, awaitingResolve: open.length - unanswered });
         } catch { /* this PR's review data stays unknown */ }
       }
     }
-  } catch { /* PRs without a complete entry are classified as unknown */ }
+  } catch {
+    // An incomplete inventory can contradict any earlier PR, including one
+    // already seen on another page. Only thread errors above are per-PR.
+    map.clear();
+  }
   return map;
 }
 
@@ -115,6 +126,7 @@ function classify(p, m, t, hold) {
   if (draft) blockers.push('draft');
   if (ci && !pending) blockers.push(ci.text);
   if (!t) blockers.push('review threads unknown');
+  else if (t.head !== p.sha || !sameReviewRevision(t.updatedAt, p.updatedAt)) blockers.push('review revision differs from the board scan');
   if (t && t.decision === 'CHANGES_REQUESTED') blockers.push('changes requested');
   if (t && t.unanswered > 0) blockers.push(`${t.unanswered} unanswered review thread${t.unanswered > 1 ? 's' : ''}`);
   if (m.ms === 'dirty') blockers.push('merge conflicts with base');
@@ -145,21 +157,32 @@ async function main() {
     return;
   }
   const prs = ((board.prs && board.prs.items) || []).filter((p) => p && p.number);
+  const initialChecks = new Map(prs.map((pr) => [pr.number, pr.checks]));
   const [infos, threads] = await Promise.all([pool(prs, 3, (p) => mergeInfo(p.number)), threadInfo()]);
   if (rateLimitUntil) return;
   if (dashboardBlocker) {
     console.log(`pr-nudge: skipping because ${dashboardBlocker}`);
     return;
   }
-  let holdRules;
-  try { holdRules = JSON.parse(readFileSync(HOLDS_FILE, 'utf8')); } catch { /* no configured holds */ }
+  const holdRules = await readHoldRules(HOLDS_FILE).catch(() => null);
   const rows = prs.map((p, i) => {
     const m = infos[i] || {};
     const t = threads.get(p.number) || null;
     const base = m.base || p.baseRef || '';
-    const k = classify(p, m, t, holdFor({ ...p, baseRef: base }, holdRules));
+    const state = ownershipState(p, board.prs?.ownershipIncomplete || board.meta?.stale);
+    const policy = ownershipBlocker(state) || (holdRules ? holdFor({ ...p, baseRef: base }, holdRules) : 'landing holds unknown');
+    const inventoryBlocker = board.prs.inventoryStatus !== 200 || board.prs.inventoryError
+      || !freshPrInventory(p.inventoryObservedAt) ? 'PR inventory unverified' : '';
+    const k = classify(p, m, t, policy);
+    if (inventoryBlocker) {
+      k.ready = false;
+      k.blockers.unshift(inventoryBlocker);
+    }
     const ci = (p.checks && p.checks.conclusion) || 'none';
-    return { number: p.number, title: String(p.title || '').slice(0, 90), owner: p.owner || null, base, head: p.headRef || '', headSha: p.sha || null, ms: m.ms || null, ci, unresolved: t ? t.unresolved : null, open: m.state !== 'closed' && !m.merged, ...k };
+    return { number: p.number, title: String(p.title || '').slice(0, 90), owner: p.owner || null, ownershipState: state,
+      base, head: p.headRef || '', headSha: p.sha || null, ms: m.ms || null, ci, unresolved: t?.unresolved ?? null,
+      reviewUpdatedAt: t && t.head === p.sha && sameReviewRevision(t.updatedAt, p.updatedAt) ? t.updatedAt : null,
+      reviewDecision: t?.decision ?? null, unanswered: t?.unanswered ?? null, open: m.state !== 'closed' && !m.merged, ...k };
   }).filter((r) => r.open);
   const tag = (r) => `#${r.number}->${r.base}${r.ci === 'none' ? ' (no CI)' : ''}${r.humansStep ? ` (${r.humansStep})` : ''}`;
 
@@ -167,7 +190,7 @@ async function main() {
   try { prevPosted = JSON.parse(readFileSync(STATE_FILE, 'utf8'))?.posted; } catch { /* start with empty post history */ }
   const byOwner = new Map();
   for (const r of rows) {
-    const k = r.owner || '(unowned)';
+    const k = r.ownershipState === 'assigned' ? r.owner : '(unowned)';
     if (!byOwner.has(k)) byOwner.set(k, []);
     byOwner.get(k).push(r);
   }
@@ -175,6 +198,7 @@ async function main() {
   const posted = prevPosted && typeof prevPosted === 'object' && !Array.isArray(prevPosted) ? prevPosted : {};
   const summary = [];
   for (const [owner, list] of [...byOwner.entries()].sort()) {
+    const summaryStart = summary.length;
     list.sort((a, b) => a.number - b.number);
     const ready = list.filter((r) => r.ready);
     const toMain = ready.filter((r) => r.base === 'main');
@@ -182,7 +206,7 @@ async function main() {
     summary.push(`${owner}: ${list.length} open, ${ready.length} ready (${toMain.length} into main)`);
     for (const r of notReady) summary.push(`  #${r.number} -> ${r.base}: ${r.blockers.join('; ')}`);
     if (ready.length) summary.push(`  ready: ${ready.map(tag).join(' ')}`);
-    if (!POST || owner === '(unowned)') continue;
+    if (!POST || owner === '(unowned)' || !holdRules) continue;
     const sig = notReady.map((r) => `${r.number}:${r.blockers.join('|')}`).join(',') + `/ready:${ready.map((r) => r.number).join(',')}`;
     const last = posted[owner] || {};
     const stale = !last.at || (nowMs - last.at) / 60000 >= REPOST_MIN;
@@ -196,8 +220,29 @@ async function main() {
     lines.push('Fix the top group first. Reply to threads; resolving and squashing wait for the owner\'s own word (rule 4).');
     const text = lines.slice(0, 10).join('\n');
     // Git Bash occasionally fails to fork or hits a file lock; retry once after a short pause.
-    let r = await run('bash', [path.join(CHAT_DIR, 'chat.sh'), 'post', 'chat', 'note', text]);
-    if (!r.ok) { await new Promise((ok) => setTimeout(ok, 3000)); r = await run('bash', [path.join(CHAT_DIR, 'chat.sh'), 'post', 'chat', 'note', text]); }
+    const expectedRows = JSON.stringify(list.map((row) => ({
+      number: row.number, owner, head: row.headSha, baseRef: row.base, draft: row.draft,
+      reviewUpdatedAt: row.reviewUpdatedAt, reviewDecision: row.reviewDecision, unanswered: row.unanswered,
+      hold: row.blockers.find((blocker) => blocker.startsWith('hold: ')) || '',
+      ci: row.ci, ciBlocker: ciBlocker(initialChecks.get(row.number))?.text ?? null, ready: Boolean(row.ready),
+    })));
+    const nonce = BigInt('0x' + randomUUID().replaceAll('-', '')).toString();
+    let r = await postNudge(text, nonce, expectedRows);
+    if (!r.ok && !r.deferred) {
+      await new Promise((ok) => setTimeout(ok, 3000));
+      r = await postNudge(text, nonce, expectedRows);
+    }
+    if (r.deferred) {
+      // The guard rejected the group without identifying individual rows.
+      // Keep this pass's blockers and withhold each unconfirmed READY.
+      for (const row of ready) {
+        row.ready = false;
+        row.blockers.push('publication snapshot unverified');
+      }
+      summary.splice(summaryStart);
+      summary.push(`${owner}: note deferred because the publication snapshot could not confirm the queued readiness`);
+      continue;
+    }
     if (r.ok) posted[owner] = { at: nowMs, sig };
     const errTail = r.err.trim().split('\n').filter(Boolean).slice(-2).join(' / ').slice(-240);
     summary.push(`  -> ${r.ok ? 'posted' : `post failed after retry: ${errTail}`}`);

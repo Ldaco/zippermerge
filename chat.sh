@@ -114,20 +114,20 @@ in_list() {
 }
 
 take_file_lock() {
-  local fd=$1 wait_seconds=$2
+  local fd=$1 wait_seconds=$2 access=${3:-write}
   if command -v flock >/dev/null 2>&1; then
     flock -x -w "$wait_seconds" "$fd"
   elif command -v perl >/dev/null 2>&1; then
     # Git Bash ships Perl, including flock(), but lacks the flock command.
     perl -MFcntl=:flock -MErrno -e '
-      open my $gate, ">&=", $ARGV[0] or die "open gate descriptor: $!\n";
+      open my $gate, ($ARGV[2] eq "read" ? "<&=" : ">&="), $ARGV[0] or die "open gate descriptor: $!\n";
       for (my $left = $ARGV[1] * 20 || 1; $left > 0; $left--) {
         exit 0 if flock($gate, LOCK_EX | LOCK_NB);
         die "flock: $!\n" unless $!{EWOULDBLOCK} || $!{EAGAIN} || $!{EINTR};
         select undef, undef, undef, 0.05 if $left > 1;
       }
       exit 1;
-    ' "$fd" "$wait_seconds"
+    ' "$fd" "$wait_seconds" "$access"
   else
     return 127
   fi
@@ -136,12 +136,23 @@ take_file_lock() {
 # Keep the active record in place until its ownership or age has been checked.
 # All three lock commands take this gate before reading or changing that record.
 lock_gate() {
-  local name=$1 wait_seconds=${2:-5} retry=${3:-0} gate status=0
+  local name=$1 wait_seconds=${2:-5} retry=${3:-0} gate status=0 access=write
   gate="$D/locks/.$name.change.lock"
   # Keep the same file for every caller. The OS releases the lock when the
   # last inherited descriptor closes, including after a crash or forced exit.
-  exec {gate_fd}>> "$gate" || die "could not open the change gate for $name: $gate"
-  take_file_lock "$gate_fd" "$wait_seconds" || status=$?
+  if [ ! -e "$gate" ]; then
+    # The empty gate is shared infrastructure. Its parent directory and default
+    # ACL govern board access even if the creating process has a private umask.
+    if ! (umask 022; set -C; : > "$gate") 2>/dev/null && [ ! -f "$gate" ]; then
+      die "could not create the change gate for $name: $gate"
+    fi
+  fi
+  if { exec {gate_fd}< "$gate"; } 2>/dev/null; then
+    access=read
+  else
+    exec {gate_fd}>> "$gate" || die "could not open the change gate for $name: $gate"
+  fi
+  take_file_lock "$gate_fd" "$wait_seconds" "$access" || status=$?
   case $status in
     0) return 0 ;;
     1)
@@ -211,7 +222,7 @@ ticket_file() {
 waiter_live() (
   local probe_fd
   exec {probe_fd}< "$1" || exit 1
-  ! take_file_lock "$probe_fd" 0
+  ! take_file_lock "$probe_fd" 0 read
 ) 2>/dev/null
 
 queue_head() {
@@ -401,12 +412,75 @@ ensure_dirs() {
   mkdir -p "$D/status" "$D/log/archive" "$D/claims" "$D/locks/released" "$D/locks/broken" "$D/.lastread" "$D/reservations/released"
 }
 
-do_post() { # slug kind body [re-logfile]
-  local slug=$1 kind=$2 body=$3 re=${4:-} s f n=0 extra=""
+publish_delivery() (
+  local slug=$1 kind=$2 body=$3 delivery=$4 extra=$5 key=$6 file="" candidate s at prepared_dir tmp nonce directory suffix receipt_fd
+  [[ "$delivery" =~ ^([0-9]{8}T[0-9]{6}Z-)?([0-9]{1,39})$ ]] || die "invalid log delivery ID"
+  nonce=${BASH_REMATCH[2]}
+  local nudge_snapshot=""
+  # Receive the complete request before taking the gate. A stalled input pipe
+  # must not block checkpoints or other publishers.
+  if [ "$key" = --nudge ]; then nudge_snapshot=$(cat); fi
+  # Keep the ID check and append together, including across a restart.
+  lock_gate log-publication
+  local suffixes=("-delivery-$nonce")
+  # Ordinary same-second posts already use -1 through -9. Other bare
+  # decimal suffixes are receipts written before the delivery namespace.
+  if ! [[ "$nonce" =~ ^[1-9]$ ]]; then suffixes+=("-$nonce"); fi
+  for suffix in "${suffixes[@]}"; do
+    for directory in "$D/log" "$D/log/archive"; do
+      for candidate in "$directory"/????????T??????Z_"${slug}_${kind}${suffix}.md"; do
+        valid_log_name "${candidate##*/}" || continue
+        # The archiver may rename the record between globbing and opening.
+        # An open descriptor pins the exact receipt through the comparison.
+        if ! { exec {receipt_fd}< "$candidate"; } 2>/dev/null; then
+          if [ "$directory" != "$D/log" ] || [ -e "$candidate" ]; then die "could not read log receipt ${candidate##*/}"; fi
+          exec {receipt_fd}< "$D/log/archive/${candidate##*/}" || die "could not read archived log receipt ${candidate##*/}"
+        fi
+        file=$candidate
+        break 3
+      done
+    done
+  done
+  if [ -n "$file" ]; then
+    s=${file##*/}; s=${s%%_*}
+  else
+    s=$(stamp)
+    file="$D/log/${s}_${slug}_${kind}-delivery-${nonce}.md"
+  fi
+  at="${s:0:4}-${s:4:2}-${s:6:2}T${s:9:2}:${s:11:2}:${s:13:2}Z"
+  # The private directory inherits the log's default ACL. Create its record
+  # with the caller's ordinary file permissions before linking it into the log.
+  prepared_dir=$(umask 077; mktemp -d "$D/log/.post.XXXXXX") || die "could not prepare log entry"
+  tmp="$prepared_dir/${file##*/}"
+  trap 'rmdir -- "$prepared_dir"' EXIT
+  excl_write "$tmp" "from: $slug
+kind: $kind
+at: $at${extra}
+
+$body" || die "could not write prepared log entry"
+  trap 'rm -f -- "$tmp"; rmdir -- "$prepared_dir"' EXIT
+  if [ -n "${receipt_fd:-}" ]; then
+    cmp -s -- "$tmp" - <&"$receipt_fd" || die "could not publish log delivery ${file##*/}"
+  elif [ "$key" = --nudge ]; then
+    CHAT_DIR="$D" node "$HERE/bin/coordinator-publication.mjs" --nudge "$delivery" "$tmp" "$file" <<< "$nudge_snapshot" || return "$?"
+  elif [ -n "$key" ]; then
+    CHAT_DIR="$D" node "$HERE/bin/coordinator-publication.mjs" "$key" "$delivery" "$tmp" "$file" || return "$?"
+  else
+    node "$HERE/bin/publish-log-record.mjs" "$tmp" "$file" || return "$?"
+  fi
+  echo "POSTED log/${file##*/}"
+)
+
+do_post() { # slug kind body [re-logfile] [delivery-id] [coordinator-key]
+  local slug=$1 kind=$2 body=$3 re=${4:-} delivery=${5:-} key=${6:-} s f n=0 extra=""
   valid_slug "$slug"
   if [ -n "$re" ]; then extra="
 re: $re"; fi
   in_list "$kind" $KINDS || die "kind must be one of: $KINDS"
+  if [ -n "$delivery" ]; then
+    publish_delivery "$slug" "$kind" "$body" "$delivery" "$extra" "$key"
+    return
+  fi
   s=$(stamp)
   while :; do
     if [ "$n" -eq 0 ]; then f="$D/log/${s}_${slug}_${kind}.md"; else f="$D/log/${s}_${slug}_${kind}-$n.md"; fi
@@ -565,7 +639,8 @@ chat.sh: coordination helper. All times UTC.
 
   new <slug>                          show log entries from others since your last read; advance your marker
   board                               print every status/*.md, held locks, queue and latest claims
-  post <slug> <kind> "<text>"         append a log entry. kinds: hello status claim release lock unlock ask alert done note
+  post <slug> <kind> "<text>" [--delivery-id <id>]
+                                      append a log entry. kinds: hello status claim release lock unlock ask alert done note
   migration <slug> <name> "<ref>"     claim the NEXT free migration number (checks fresh origin/main AND claims/)
   claim-number <slug> <N> <name> "<ref>"   claim one specific number (one you already created); fails if taken or <= main
   lock <name> <slug> ["<why>"]        take a lock. names: full-test-suite | main-freeze
@@ -604,7 +679,28 @@ case $cmd in
   post)
     need $# 3
     no_human "$1"
-    do_post "$1" "$2" "$3"
+    if [ $# -eq 3 ]; then
+      do_post "$1" "$2" "$3"
+    else
+      [[ $# -ge 5 && $# -le 7 && "$4" = --delivery-id && -n "$5" ]] || die "expected --delivery-id <id>"
+      key=""
+      if [ $# -eq 6 ]; then
+        [[ "$6" = --nudge && "$1" = chat && "$2" = note ]] || die "invalid nudge publication"
+        key=--nudge
+      fi
+      if [ $# -eq 7 ]; then
+        [[ "$6" = --coordinator-key && -n "$7" && "$7" != --nudge ]] || die "expected --coordinator-key <key>"
+        key=$7
+      fi
+      do_post "$1" "$2" "$3" '' "$5" "$key"
+    fi
+    ;;
+
+  coordinator-checkpoint)
+    # Publish coordinator state under the same gate as the final ID check.
+    [[ $# -eq 2 && "$1" =~ ^coordinator-tick\.json\.[0-9a-f-]{36}\.tmp$ ]] || die "invalid coordinator checkpoint"
+    lock_gate log-publication
+    node "$HERE/bin/coordinator-checkpoint.mjs" "$D/state/coordinator-tick.json" "$D/state/$1" "$2"
     ;;
 
   reply)
@@ -695,6 +791,15 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
   new)
     need $# 1
     slug=$1; valid_slug "$slug"
+    # Serialize this slug's reads through output and marker commit.
+    lock_gate "log-reader-$slug"
+    reader_gate_fd=$gate_fd
+    # A killed reader cannot run its EXIT trap. Only this slug's completed
+    # lock acquisition makes it safe to remove its abandoned snapshots.
+    for stale in "$D/.lastread/.$slug."??????????; do
+      if [[ -d "$stale" && ${stale##*.} != *[!a-zA-Z0-9]* ]]; then rm -rf -- "$stale"; fi
+    done
+    lock_gate log-publication
     mark="$D/.lastread/$slug"; seen=""
     if [ -f "$mark" ]; then
       while IFS= read -r b || [ -n "$b" ]; do
@@ -707,8 +812,13 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
     newest=$last; latest=$seen
     files=()
     for f in "$D"/log/*.md; do
-      if [ ! -f "$f" ] || ! valid_log_name "${f##*/}"; then continue; fi
-      b=${f##*/}; s=${b%%_*}
+      b=${f##*/}
+      valid_log_name "$b" || continue
+      if [ ! -f "$f" ] && [ ! -f "$D/log/archive/$b" ]; then
+        if [ -e "$f" ] || [ -L "$f" ]; then continue; fi
+        die "could not find selected log/$b"
+      fi
+      s=${b%%_*}
       if [[ "$s" < "$last_stamp" ]]; then continue; fi
       if [ "$s" = "$last_stamp" ]; then
         case $'\n'$seen$'\n' in *$'\n'"$b"$'\n'*) continue ;; esac
@@ -718,9 +828,48 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
       newest=$b
       latest=$b${latest:+$'\n'$latest}
     done
+    if [ -z "$last" ] && [ ${#files[@]} -gt 20 ]; then files=("${files[@]:$(( ${#files[@]} - 20 ))}"); fi
+    if [ ${#files[@]} -gt 0 ]; then
+      snapshot=$(mktemp -d "$D/.lastread/.$slug.XXXXXXXXXX")
+      trap 'rm -rf -- "$snapshot"' EXIT
+      # Hard links pin records without copying. Where links are unavailable,
+      # pin a bounded batch of open files and copy it outside the publication
+      # gate. The archiver preserves each selected name in log/archive.
+      for ((i = 0; i < ${#files[@]}; i += 32)); do
+        if [ -z "$gate_fd" ]; then lock_gate log-publication; fi
+        batch=("${files[@]:i:32}")
+        if ! ln -- "${batch[@]}" "$snapshot/" 2>/dev/null; then
+          pinned_fds=(); pinned_names=()
+          for f in "${batch[@]}"; do
+            b=${f##*/}
+            if [ -f "$snapshot/$b" ]; then continue; fi
+            for source in "$f" "$D/log/archive/$b"; do
+              if [ ! -f "$source" ]; then continue; fi
+              if ln -- "$source" "$snapshot/" 2>/dev/null; then continue 2; fi
+              if { exec {source_fd}< "$source"; } 2>/dev/null; then
+                pinned_fds+=("$source_fd"); pinned_names+=("$b")
+                continue 2
+              fi
+              if [ -e "$source" ]; then die "could not snapshot $source"; fi
+            done
+            die "could not snapshot log/$b"
+          done
+          if [ ${#pinned_fds[@]} -gt 0 ]; then
+            exec {gate_fd}>&-
+            gate_fd=''
+            for j in "${!pinned_fds[@]}"; do
+              source_fd=${pinned_fds[j]}
+              cat <&"$source_fd" > "$snapshot/${pinned_names[j]}" || die "could not copy log/${pinned_names[j]}"
+              exec {source_fd}<&-
+            done
+          fi
+        fi
+      done
+      printf '%s\n' "$latest" > "$snapshot/marker"
+    fi
+    if [ -n "$gate_fd" ]; then exec {gate_fd}>&-; fi
     show_locks
     if [ ${#files[@]} -eq 0 ]; then echo "NOTHING NEW since ${last:-the start}"; exit 0; fi
-    if [ -z "$last" ] && [ ${#files[@]} -gt 20 ]; then files=("${files[@]:$(( ${#files[@]} - 20 ))}"); fi
     shown=0
     for f in "${files[@]}"; do
       b=${f##*/}
@@ -731,16 +880,16 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
         body && /^(=== |from:|kind:|at:|via:|re:|--- read up to |LOCK HELD:|LOCKS:|NOTHING NEW)/ { $0 = "  " $0 }
         { print }
         /^\r?$/ { body = 1 }
-      ' "$f"
+      ' "$snapshot/$b"
       echo
       shown=$((shown + 1))
     done
-    tmp=$(mktemp "$mark.XXXXXX")
-    trap 'rm -f -- "$tmp"' EXIT
-    printf '%s\n' "$latest" > "$tmp"
-    mv -f -- "$tmp" "$mark"
     if [ "$shown" -eq 0 ]; then echo "NOTHING NEW from other sessions"; fi
     echo "--- read up to log/$newest"
+    mv -f -- "$snapshot/marker" "$mark"
+    rm -rf -- "$snapshot"
+    trap - EXIT
+    exec {reader_gate_fd}>&-
     ;;
 
   board)
@@ -838,13 +987,23 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
     ;;
 
   archive)
+    lock_gate log-archive
     # Some BSD versions use -d to set the daylight saving time flag.
     cutoff=$(date -u -v-3d +%Y%m%dT%H%M%SZ 2>/dev/null || date -u -d '3 days ago' +%Y%m%dT%H%M%SZ)
     moved=0
     for f in "$D"/log/*.md; do
       if [ ! -e "$f" ]; then continue; fi
       b=${f##*/}
-      if [[ "$b" < "$cutoff" ]]; then mv "$f" "$D/log/archive/"; moved=$((moved + 1)); fi
+      if [[ "$b" < "$cutoff" ]]; then
+        archived="$D/log/archive/$b"
+        if [ -e "$archived" ] || [ -L "$archived" ]; then
+          cmp -s -- "$f" "$archived" || die "conflicting archive record: $b"
+          rm -- "$f"
+        else
+          mv -- "$f" "$archived"
+        fi
+        moved=$((moved + 1))
+      fi
     done
     echo "ARCHIVED $moved entries older than $cutoff"
     ;;

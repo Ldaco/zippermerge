@@ -88,13 +88,12 @@ test('#109 Workspace groups check words, linked title and secondary metadata per
 });
 
 test('#126 check-run failure blocks readiness and has a distinct Graph label', async () => {
-  const prState = {};
-  await script(server, ['refreshPrs'], 'refreshPrs()', {
-    PR_REPO: 'fixture/repo', prState, listOpenPrs: async () => [{ number: 1, sha: 'fixture' }],
-    pooled: (items, n, fn) => Promise.all(items.map(fn)), fetchCheckRuns: async () => { throw Error('HTTP 503'); },
-    fetchCommitStatus: async () => 'none', summarizeCi, schedulePrs() {}, PR_RATE_LIMIT_BACKOFF_MS: 1000,
+  const pr = { number: 1, sha: 'fixture' };
+  await script(server, ['enrichCi'], 'enrichCi(pr)', {
+    pr, prState: {}, inventoryVersion: 0, isCurrentCiPr: candidate => candidate === pr, PR_CI_BUDGET_MS: 120000,
+    fetchCheckRuns: async () => { throw Error('HTTP 503'); }, fetchCommitStatus: async () => 'none', summarizeCi,
   });
-  const checks = prState.items[0].checks;
+  const { checks } = pr;
   assert.equal(checks.conclusion, 'unknown');
   assert.equal(ciBlocker(checks).state, 'unknown');
   const states = graph.slice(graph.indexOf('  const CI_STATES'), graph.indexOf('  function makeCiMark'));

@@ -9,9 +9,11 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { CHAT_ROOT, HUMAN, MIG_DIR, PR_REPO, REPO, canonicalPath } from '../bin/config.mjs';
-import { openPullRequestPages, PR_RATE_LIMIT_BACKOFF_MS, PR_RATE_LIMIT_HEADER, requestPrApi } from '../bin/github-pr-pages.mjs';
+import { freshPrInventory, openPullRequestPages, PR_INVENTORY_MAX_AGE_MS, PR_RATE_LIMIT_BACKOFF_MS, PR_RATE_LIMIT_HEADER, readCoordinatorRateLimit, requestPrApi } from '../bin/github-pr-pages.mjs';
 import { ciBlocker, summarizeCi } from '../bin/pr-ci.mjs';
-import { holdFor } from '../bin/pr-holds.mjs';
+import { currentNudgeReview } from '../bin/pr-review-pages.mjs';
+import { explicitPrOwners, parseStatus, prAssignment, readMdNames, readPublicationPolicy } from '../bin/pr-assignment.mjs';
+import { holdFor, ownershipBlocker, ownershipState, readHoldRules } from '../bin/pr-holds.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = CHAT_ROOT;
 // Random per-process token embedded in served HTML; required by POST /api/post. Never logged.
@@ -27,13 +29,8 @@ const BOARD_CACHE_WRITE_EVERY_MS = 60 * 1000;
 const HOST = '127.0.0.1';
 const FILE_RE = /\.(ts|tsx|mjs|js|json|md|sql)$/i;
 
-async function listMd(dir) {
-  try {
-    const names = await readdir(dir, { withFileTypes: true });
-    return names.filter((d) => d.isFile() && d.name.endsWith('.md')).map((d) => d.name).sort();
-  } catch {
-    return [];
-  }
+function listMd(dir) {
+  return readMdNames(dir).catch(() => []);
 }
 
 async function readFileInfo(file) {
@@ -48,45 +45,6 @@ function parseKeyValues(text) {
     if (m && !(m[1] in out)) out[m[1].trim()] = m[2].trim();
   }
   return out;
-}
-
-function parseStatus(text) {
-  const lines = text.split('\n');
-  const result = { title: '', updated: '', state: '', fields: {}, order: [] };
-  const first = lines[0] || '';
-  const h = /^#\s*(\S+)(?:\s*\(([^)]*)\))?\s*(.*)$/.exec(first);
-  if (h) {
-    result.headSlug = h[1];
-    result.title = h[2] || '';
-    const rest = h[3] || '';
-    const u = /updated:\s*(\S+)/.exec(rest);
-    const s = /state:\s*(\S+)/.exec(rest);
-    if (u) result.updated = u[1];
-    if (s) result.state = s[1].toLowerCase();
-  }
-  let cur = null;
-  for (const line of lines.slice(1)) {
-    if (!line.trim()) continue;
-    const item = /^\s*-\s+(.*)$/.exec(line);
-    if (item && cur) {
-      cur.items.push(item[1]);
-      continue;
-    }
-    const kv = /^([A-Za-z][A-Za-z0-9 /_-]*?):\s*(.*)$/.exec(line);
-    if (kv) {
-      const key = kv[1].trim();
-      if (!result.fields[key]) {
-        result.fields[key] = { value: kv[2].trim(), items: [] };
-        result.order.push(key);
-      } else {
-        result.fields[key].value += (result.fields[key].value ? ' ' : '') + kv[2].trim();
-      }
-      cur = result.fields[key];
-    } else if (cur) {
-      cur.items.push(line.trim());
-    }
-  }
-  return result;
 }
 
 function extractPaths(line) {
@@ -146,15 +104,22 @@ function hotFileOverlaps(sessions) {
 
 async function buildSessions() {
   const dir = path.join(ROOT, 'status');
+  let names;
+  try {
+    names = await readMdNames(dir);
+  } catch (error) {
+    console.warn(`PR ownership is incomplete because ${dir} could not be listed (${error.message})`);
+    return null;
+  }
   const out = [];
-  for (const name of await listMd(dir)) {
+  for (const name of names) {
     const slug = name.replace(/\.md$/, '');
     try {
       const { text, mtime } = await readFileInfo(path.join(dir, name));
-      let parsed;
-      try { parsed = parseStatus(text); } catch { parsed = { fields: {}, order: [], title: '', updated: '', state: '' }; }
+      const parsed = parseStatus(text);
       out.push({ slug, file: name, mtime, raw: text, ...parsed });
     } catch (e) {
+      console.warn(`PR ownership is incomplete because ${path.join(dir, name)} could not be read (${e.message})`);
       out.push({ slug, file: name, mtime: null, raw: '', fields: {}, order: [], title: '', updated: '', state: '', error: String(e.message) });
     }
   }
@@ -296,7 +261,7 @@ function parseLogName(name) {
   const m = LOG_NAME_RE.exec(name);
   if (!m) return null;
   const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
-  return { name, iso, ms: Date.parse(iso), slug: m[7], kind: m[8].replace(/-\d+$/, '') };
+  return { name, iso, ms: Date.parse(iso), slug: m[7], kind: m[8].replace(/-(?:delivery-)?\d+$/, '') };
 }
 
 function logIndex(names) {
@@ -307,7 +272,8 @@ let timelineLogCache = new Map();
 async function buildTimelineHistory() {
   const nowMs = Date.now();
   const cutoff = nowMs - 4 * 60 * MIN;
-  const [names, sessions] = await Promise.all([listMd(path.join(ROOT, 'log')), buildSessions()]);
+  const [names, scanned] = await Promise.all([listMd(path.join(ROOT, 'log')), buildSessions()]);
+  const sessions = scanned ?? [];
   const nextCache = new Map();
   const records = await pooled(names, 8, async (name) => {
     const canonical = parseLogName(name);
@@ -770,47 +736,103 @@ async function refreshWorktrees(prevData) {
 }
 
 // ---- open PRs (GraphQL inventory, REST CI, background refresh with backoff) ----
-const PR_EVERY_MS = 5 * MIN;
-const prState = { fetchedAt: null, at: 0, error: null, items: [], inflight: false };
+const PR_INVENTORY_INTERVAL_MS = 4 * MIN;
+const PR_CI_BUDGET_MS = 2 * MIN;
+const prState = { fetchedAt: null, at: 0, inventoryStatus: 0, inventoryError: null, ciError: null, inventory: new Map(), staging: null };
+const queuedCi = new Set();
+const awaitingCi = summarizeCi(null, 'unknown');
+let inventoryVersion = 0;
+const runningCi = new Set();
 let githubRateLimitUntil = 0;
+const coordinatorStateFile = path.join(ROOT, 'state', 'coordinator-tick.json');
+
+function githubBackoffDeadline() {
+  const deadline = Math.max(githubRateLimitUntil, readCoordinatorRateLimit(coordinatorStateFile));
+  return deadline > Date.now() ? deadline : 0;
+}
 
 function githubPollingPaused() {
-  return Date.now() < githubRateLimitUntil;
+  try { return githubBackoffDeadline() > 0; }
+  catch { return true; }
 }
 
 async function requestDashboardPrApi(args, opts) {
-  if (githubPollingPaused()) return { ok: false, out: '', err: 'GitHub rate-limit backoff active' };
+  try {
+    if (githubBackoffDeadline()) return { ok: false, out: '', err: 'GitHub rate-limit backoff active' };
+  } catch (error) {
+    return { ok: false, out: '', err: `cannot read coordinator rate-limit state: ${error.message}` };
+  }
   const result = await requestPrApi(args, opts);
   githubRateLimitUntil = Math.max(githubRateLimitUntil, result.rateLimitUntil);
   return result;
 }
 
-async function ghApi(endpoint) {
-  const result = await requestDashboardPrApi(['api', endpoint], { timeout: 20000, maxBuffer: 16 * 1024 * 1024 });
+async function ghApi(endpoint, deadline, pr) {
+  if (!isCurrentCiPr(pr)) throw new Error('PR head is no longer current');
+  const timeout = Math.min(20000, deadline - Date.now());
+  if (timeout <= 0) throw new Error('PR CI lookup timed out');
+  const result = await requestDashboardPrApi(['api', endpoint], { timeout, maxBuffer: 16 * 1024 * 1024 });
   if (!result.ok) throw new Error(result.err.trim().split('\n').slice(0, 3).join(' ').slice(0, 300));
   return result.out;
 }
 
-async function listOpenPrs() {
-  const prs = [];
-  const fields = 'title url isDraft headRefName baseRefName author { login } updatedAt headRefOid';
-  for await (const page of openPullRequestPages(PR_REPO, fields, requestDashboardPrApi)) {
-    for (const p of page) prs.push({
-      number: p.number, title: p.title, url: p.url, draft: Boolean(p.isDraft),
-      headRef: p.headRefName, baseRef: p.baseRefName,
-      author: p.author?.login || null, updatedAt: p.updatedAt, sha: p.headRefOid,
-    });
-  }
-  return prs.reverse(); // The dashboard lists newest first.
+function currentInventoryEntry(number) {
+  return prState.staging?.get(number) ?? (prState.inventoryError ? null : prState.inventory.get(number));
 }
 
-async function fetchCheckRuns(sha) {
+function usableInventoryEntry(number, now) {
+  const entry = currentInventoryEntry(number);
+  return !prState.inventoryError && entry?.row.sha && freshPrInventory(entry.observedAt, now) ? entry : null;
+}
+
+function isCurrentCiPr(pr) {
+  return currentInventoryEntry(pr.number)?.ci === pr;
+}
+
+function inventoryRow({ row, ci }) {
+  return { ...row, checks: ci.checks, awaitingCheckRuns: ci.awaitingCheckRuns };
+}
+
+async function stageOpenPrs() {
+  const fields = 'title url isDraft headRefName baseRefName author { login } updatedAt headRefOid';
+  let observedAt;
+  const requestPage = (args, opts) => {
+    observedAt = Date.now();
+    return requestDashboardPrApi(args, opts);
+  };
+  for await (const page of openPullRequestPages(PR_REPO, fields, requestPage)) {
+    const jobs = [];
+    for (const p of page) {
+      const row = {
+        number: p.number, title: p.title, url: p.url, draft: Boolean(p.isDraft),
+        headRef: p.headRefName, baseRef: p.baseRefName,
+        author: p.author?.login || null, updatedAt: p.updatedAt, sha: p.headRefOid,
+      };
+      const previous = currentInventoryEntry(row.number)?.ci;
+      const ci = row.sha && previous?.sha === row.sha ? previous
+        : { number: row.number, sha: row.sha, checks: awaitingCi, awaitingCheckRuns: true };
+      if (previous && previous !== ci) queuedCi.delete(previous);
+      prState.staging.set(row.number, { row, ci, observedAt });
+      if (ci.sha && !runningCi.has(ci)) {
+        ci.checks = awaitingCi;
+        ci.awaitingCheckRuns = true;
+        jobs.push(ci);
+      }
+    }
+    inventoryVersion++;
+    for (const ci of jobs.reverse()) queuedCi.add(ci);
+    drainCiQueue();
+  }
+}
+
+async function fetchCheckRuns(pr, deadline, onPartial) {
+  const { sha } = pr;
   const pageSize = 100;
   const runs = [];
   const ids = new Set();
   let expected;
   for (let page = 1; ; page++) {
-    const { total_count: total, check_runs: items } = JSON.parse(await ghApi(`repos/${PR_REPO}/commits/${sha}/check-runs?per_page=${pageSize}&page=${page}`));
+    const { total_count: total, check_runs: items } = JSON.parse(await ghApi(`repos/${PR_REPO}/commits/${sha}/check-runs?per_page=${pageSize}&page=${page}`, deadline, pr));
     expected ??= total;
     if (!Number.isSafeInteger(total) || total < 0 || total !== expected
       || !Array.isArray(items) || items.length !== Math.min(pageSize, total - runs.length)) {
@@ -822,47 +844,82 @@ async function fetchCheckRuns(sha) {
       runs.push(run);
     }
     if (runs.length === total) return runs;
+    onPartial(runs);
   }
 }
 
-async function fetchCommitStatus(sha) {
+async function fetchCommitStatus(pr, deadline) {
   // The combined state includes every context. Only fetch one status detail.
-  const { state, total_count: total } = JSON.parse(await ghApi(`repos/${PR_REPO}/commits/${sha}/status?per_page=1`));
+  const { state, total_count: total } = JSON.parse(await ghApi(`repos/${PR_REPO}/commits/${pr.sha}/status?per_page=1`, deadline, pr));
   if (total === 0 && state === 'pending') return 'none';
   if (Number.isSafeInteger(total) && total > 0 && ['success', 'pending', 'failure'].includes(state)) return state;
-  throw new Error(`invalid combined commit status for ${sha}`);
+  throw new Error(`invalid combined commit status for ${pr.sha}`);
+}
+
+async function enrichCi(pr) {
+  const deadline = Date.now() + PR_CI_BUDGET_MS;
+  const publishChecks = (checks) => {
+    if (!isCurrentCiPr(pr)) return;
+    pr.checks = checks;
+    pr.awaitingCheckRuns = false;
+    inventoryVersion++;
+  };
+  const recordCiError = (error) => {
+    if (isCurrentCiPr(pr)) prState.ciError ??= String(error?.message || error);
+    return null;
+  };
+  let partialRuns = null;
+  const runs = await fetchCheckRuns(pr, deadline, (page) => {
+    partialRuns = page;
+    publishChecks(summarizeCi(page, 'unknown', false));
+  }).catch(recordCiError);
+  publishChecks(summarizeCi(runs ?? partialRuns, 'unknown', runs !== null));
+  const status = await fetchCommitStatus(pr, deadline).catch(recordCiError);
+  publishChecks(summarizeCi(runs ?? partialRuns, status ?? 'unknown', runs !== null));
+}
+
+function drainCiQueue() {
+  while (runningCi.size < 4 && queuedCi.size) {
+    const pr = queuedCi.values().next().value;
+    queuedCi.delete(pr);
+    runningCi.add(pr);
+    enrichCi(pr).finally(() => {
+      runningCi.delete(pr);
+      drainCiQueue();
+    });
+  }
 }
 
 async function refreshPrs() {
-  if (!PR_REPO || prState.inflight) return;
-  prState.inflight = true;
-  let errMsg = null;
-  const incomplete = (err) => {
-    errMsg ||= String((err && err.message) || err);
-    return null;
-  };
+  if (!PR_REPO || prState.staging) return;
+  prState.staging = new Map();
+  prState.ciError = null;
+  const started = Date.now();
   try {
-    const base = await listOpenPrs();
-    const items = await pooled(base, 4, async (pr) => {
-      if (!pr.sha) return { ...pr, checks: summarizeCi(null) };
-      const runs = await fetchCheckRuns(pr.sha).catch(incomplete);
-      const status = await fetchCommitStatus(pr.sha).catch(incomplete);
-      return { ...pr, checks: summarizeCi(runs, status ?? 'unknown') };
-    });
-    prState.items = items.filter(Boolean);
-    prState.fetchedAt = new Date().toISOString();
+    await stageOpenPrs();
+    // Only a completed cursor walk confirms that an unseen PR has closed.
+    prState.inventory = prState.staging;
     prState.at = Date.now();
-  } catch (e) {
-    incomplete(e);
+    prState.fetchedAt = new Date(prState.at).toISOString();
+    prState.inventoryStatus = 200;
+    prState.inventoryError = null;
+  } catch (error) {
+    prState.inventoryStatus = error.status >= 400 ? error.status : 0;
+    prState.inventoryError = String(error?.message || error);
+  } finally {
+    prState.staging = null;
+    inventoryVersion++;
+    for (const pr of queuedCi) if (!isCurrentCiPr(pr)) queuedCi.delete(pr);
+    schedulePrs(prState.inventoryError ? PR_RATE_LIMIT_BACKOFF_MS : Math.max(0, started + PR_INVENTORY_INTERVAL_MS - Date.now()));
   }
-  prState.error = errMsg;
-  prState.inflight = false;
-  schedulePrs(errMsg ? PR_RATE_LIMIT_BACKOFF_MS : PR_EVERY_MS);
 }
 
 function schedulePrs(delay) {
   const t = setTimeout(() => {
-    const remaining = githubRateLimitUntil - Date.now();
+    let deadline;
+    try { deadline = githubBackoffDeadline(); }
+    catch { schedulePrs(PR_INVENTORY_INTERVAL_MS); return; }
+    const remaining = deadline - Date.now();
     if (remaining > 0) schedulePrs(remaining);
     else refreshPrs().catch(() => {});
   }, Math.min(delay, 2 ** 31 - 1));
@@ -870,25 +927,53 @@ function schedulePrs(delay) {
 }
 schedulePrs(3000);
 
-function prOwner(pr, wtItems, sessions) {
-  const w = wtItems.find((i) => i.branch && i.branch === pr.headRef && i.owner);
-  if (w) return w.owner;
-  const re = new RegExp(`#${pr.number}(?!\\d)`);
-  for (const s of sessions) {
-    const f = s.fields || {};
-    const hit = Object.values(f).some((v) => v && [v.value, ...(v.items || [])].some((l) => l && re.test(l)));
-    if (hit) return s.slug;
+function prClaimFields(sessions, previous = new Map()) {
+  if (!sessions) return previous;
+  const claims = new Map();
+  for (const { slug, fields, error } of sessions) {
+    const field = error ? previous.get(slug) : fields.PRs;
+    if (field) claims.set(slug, field);
   }
-  return null;
+  return claims;
 }
 
-function buildPrs(sessions, wtItems, nowMs) {
+async function publicationPrs(numbers) {
+  const sessions = await buildSessions();
+  if (!sessions || sessions.some((session) => session.error)) return numbers.map(() => null);
+  // Status and hold files are edited independently. After both asynchronous
+  // reads finish, verify their current versions together before using either.
+  const holdsReadable = await readHoldRules(MQ_HOLDS_FILE).then(() => true, () => false);
+  let policy;
+  try { policy = readPublicationPolicy(ROOT, PR_REPO); }
+  catch { return numbers.map(() => null); }
+  const { owners } = policy;
+  const rules = holdsReadable ? policy.rules : null;
+  const now = Date.now();
+  return numbers.map((number) => {
+    const entry = usableInventoryEntry(Number(number), now);
+    if (!entry) return null;
+    const pr = inventoryRow(entry);
+    const assignment = prAssignment(owners, pr.number, false);
+    return { ...pr, ...assignment, inventoryObservedAt: entry.observedAt, hold: rules && holdFor({ ...pr, ...assignment }, rules) };
+  });
+}
+
+function buildPrs(owners, ownershipIncomplete, nowMs) {
   return {
+    ownershipIncomplete,
     fetchedAt: prState.fetchedAt,
     ageSec: prState.fetchedAt ? Math.max(0, Math.round((nowMs - prState.at) / 1000)) : null,
-    error: prState.error,
+    error: prState.inventoryError ?? prState.ciError,
+    inventoryStatus: prState.inventoryStatus,
+    inventoryError: prState.inventoryError,
+    ciError: prState.ciError,
     rateLimited: githubPollingPaused(),
-    items: prState.items.map((p) => ({ ...p, owner: prOwner(p, wtItems, sessions) })),
+    items: Array.from(prState.inventory.values(), (retained) => {
+      const number = retained.row.number;
+      const verified = usableInventoryEntry(number, nowMs);
+      return { ...inventoryRow(verified ?? retained), ...prAssignment(owners, number, ownershipIncomplete),
+        inventoryObservedAt: verified?.observedAt ?? null };
+    }).reverse(), // The dashboard lists newest first.
   };
 }
 
@@ -901,16 +986,21 @@ function landingRank(s) {
 
 function rankSessions(slugs, lineFor, prs) {
   return slugs.map((slug) => {
-    const mine = prs.items.filter((p) => p.owner === slug).sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
+    const mine = prs.items.filter((p) => p.owner === slug && ownershipState(p, prs.ownershipIncomplete) === 'assigned')
+      .sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
     const p = mine[0] || null;
     return {
       slug, line: lineFor(slug), pr: p ? p.number : null,
-      prState: p ? (p.draft ? 'draft' : 'ready') : 'none', ci: p ? p.checks.conclusion : 'none',
+      prState: p ? (!p.inventoryObservedAt ? 'unverified' : p.draft ? 'draft' : 'ready') : 'none',
+      ci: p ? (p.inventoryObservedAt ? p.checks.conclusion : 'unknown') : 'none',
     };
   }).sort((a, b) => landingRank(a) - landingRank(b));
 }
 
 function landingSuggestion(sessions, file) {
+  if (sessions.some((s) => s.prState === 'unverified')) {
+    return { first: null, suggestion: 'PR inventory unverified. Wait for a current scan before choosing a landing order.' };
+  }
   const top = sessions[0]; const next = sessions[1];
   const first = top && next && top.prState === 'ready' && top.ci === 'success' && landingRank(top) < landingRank(next) ? top.slug : null;
   let suggestion;
@@ -1031,7 +1121,7 @@ async function refreshConflicts() {
   const wt = (await wtCache.get()).data;
   if (!wt || !wt.items.length) { res.error = 'worktree scan not ready'; return finish(); }
   let sessions = [];
-  try { sessions = await buildSessions(); } catch { /* owners stay unknown */ }
+  try { sessions = await buildSessions() ?? []; } catch { /* owners stay unknown */ }
   const cands = wt.items
     .filter((i) => i.branch !== 'main')
     .map((i) => ({
@@ -1432,7 +1522,7 @@ async function handlePost(req, res) {
 const MQ_NUDGE_FILE = path.join(ROOT, 'state', 'pr-nudge.json');
 const MQ_HOLDS_FILE = path.join(ROOT, 'state', 'pr-holds.json');
 const MQ_PLAN_FILE = path.join(ROOT, 'state', 'merge-plan.json');
-const MQ_NUDGE_SCRIPT = path.join(ROOT, 'bin', 'pr-nudge.mjs');
+const MQ_NUDGE_SCRIPT = fileURLToPath(new URL('../bin/pr-nudge.mjs', import.meta.url));
 const MQ_NUDGE_EVERY_MS = 5 * MIN;
 const MQ_MERGED_EVERY_MS = 3 * MIN;
 const MQ_PLAN_TTL_MS = 15 * 1000;
@@ -1498,7 +1588,7 @@ function refreshMqNudge() {
   mqNudge.inflight = true;
   let streaming = false;
   const child = execFile(process.execPath, [MQ_NUDGE_SCRIPT],
-    { timeout: 150000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, BOARD_URL: `http://127.0.0.1:${PORT}/api/board` } },
+    { timeout: 150000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, CHAT_DIR: ROOT, BOARD_URL: `http://127.0.0.1:${PORT}/api/board` } },
     (_err, _stdout, stderr) => {
       mqNudge.inflight = false;
       if (!streaming) for (const line of String(stderr || '').split(/\r?\n/)) observeNudgeBackoff(line);
@@ -1529,9 +1619,9 @@ async function mqReadPlan() {
 const MQ_STATUS_RANK = { landing: 0, ready: 1, ci: 2, 'needs-work': 3, stacked: 4, held: 5 };
 const MQ_CI_ONLY_RE = /^(CI still running|GitHub still computing mergeability)/;
 
-async function buildMergeQueue(sessions, wtItems, prItems, locks) {
+async function buildMergeQueue(owners, prs, locks) {
+  const prItems = prs.items;
   const out = mqEmpty(null);
-  const own = (number, headRef) => { try { return prOwner({ number, headRef }, wtItems, sessions); } catch { return null; } };
 
   let nudge = null;
   try { nudge = JSON.parse(await readFile(MQ_NUDGE_FILE, 'utf8')); } catch { nudge = null; }
@@ -1554,23 +1644,23 @@ async function buildMergeQueue(sessions, wtItems, prItems, locks) {
   out.merged = mqMerged.items
     .filter((p) => Date.parse(p.mergedAt) >= dayStart)
     .sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt))
-    .map((p) => ({ number: p.number, title: p.title, owner: own(p.number, p.head), base: p.base, mergedAt: p.mergedAt, mergedBy: p.mergedBy, url: p.url }));
+    .map((p) => ({ number: p.number, title: p.title, ...prAssignment(owners, p.number, prs.ownershipIncomplete), base: p.base, mergedAt: p.mergedAt, mergedBy: p.mergedBy, url: p.url }));
 
   const byHead = new Map();
   for (const p of prItems) if (p.headRef) byHead.set(p.headRef, p);
-  let holdRules;
-  try { holdRules = JSON.parse(await readFile(MQ_HOLDS_FILE, 'utf8')); } catch { /* no configured holds */ }
+  const holdRules = await readHoldRules(MQ_HOLDS_FILE).catch(() => null);
   const holds = new Map(prItems.map((p) => [p.number, holdFor(p, holdRules)]));
 
   const riders = new Map();
   const ridingNums = new Set();
   for (const p of prItems) {
+    if (ownershipBlocker(p.ownershipState) || !freshPrInventory(p.inventoryObservedAt)) continue;
     const hold = holds.get(p.number);
     const via = hold && /via #(\d+)/.exec(hold);
     if (via && Number(via[1]) !== p.number) {
       const w = Number(via[1]);
       ridingNums.add(p.number);
-      out.riding.push({ number: p.number, title: p.title, owner: p.owner || null, with: w });
+      out.riding.push({ number: p.number, title: p.title, owner: p.owner || null, ownershipState: p.ownershipState, with: w });
       if (!riders.has(w)) riders.set(w, []);
       riders.get(w).push(p.number);
     }
@@ -1588,18 +1678,29 @@ async function buildMergeQueue(sessions, wtItems, prItems, locks) {
     const draft = Boolean(p.draft);
     const hold = holds.get(p.number);
     const cachedHold = r?.blockers?.find((b) => /^hold: /.test(b)) || '';
+    const uncertain = ownershipBlocker(p.ownershipState) || (!freshPrInventory(p.inventoryObservedAt) ? 'PR inventory unverified' : '')
+      || (holdRules ? '' : 'landing holds unknown');
+    const reviewCurrent = r && currentNudgeReview(r, p.updatedAt);
     const current = Boolean(p.sha && p.baseRef) && r?.headSha === p.sha
-      && r.base === p.baseRef && r.draft === draft && cachedHold === hold;
-    const blockers = current ? [...(r.blockers || [])] : hold ? [hold] : [];
+      && !uncertain && r.base === p.baseRef && r.draft === draft && cachedHold === hold
+      && (!r.ready || reviewCurrent)
+      && ownershipState(r) === p.ownershipState && (r.owner ?? null) === p.owner;
+    const cachedBlockers = current ? r.blockers || [] : [];
+    // Drop assertions about an earlier review while keeping independent diagnostics.
+    const blockers = current ? cachedBlockers.filter((b) => reviewCurrent
+      || (b !== 'changes requested' && !/^\d+ unanswered review threads?$/.test(b))) : hold ? [hold] : [];
+    const needsReadiness = !current || blockers.length < cachedBlockers.length;
+    if (uncertain) blockers.unshift(uncertain);
     const freshCi = ciBlocker(p.checks);
     const ci = p.checks?.conclusion ?? (current ? r.ci : null);
     if (draft && !blockers.includes('draft')) blockers.push('draft');
     if (freshCi && !blockers.includes(freshCi.text)) blockers.push(freshCi.text);
-    if (!current) blockers.push('readiness not computed yet');
+    if (needsReadiness) blockers.push('readiness not computed yet');
     const stackedP = byHead.get(p.baseRef);
     const stackedOn = stackedP && stackedP.number !== p.number ? stackedP.number : null;
     let status;
-    if (out.runway.held && out.runway.prs.includes(p.number) && p.owner && p.owner === out.runway.owner) status = 'landing';
+    if (uncertain) status = 'needs-work';
+    else if (out.runway.held && out.runway.prs.includes(p.number) && p.owner && p.owner === out.runway.owner) status = 'landing';
     else if (hold) status = 'held';
     else if (stackedOn) status = 'stacked';
     else if (current && r.ready && !draft && !freshCi) status = 'ready';
@@ -1607,7 +1708,7 @@ async function buildMergeQueue(sessions, wtItems, prItems, locks) {
     else if (!blockers.length && ci === 'pending') status = 'ci';
     else status = 'needs-work';
     items.push({
-      number: p.number, title: p.title, owner: p.owner || null, base: p.baseRef || '', head: p.headRef || '', url: p.url,
+      number: p.number, title: p.title, owner: p.owner || null, ownershipState: p.ownershipState, base: p.baseRef || '', head: p.headRef || '', url: p.url,
       status, blockers, phase: phaseOf.has(p.number) ? phaseOf.get(p.number) : null, stackedOn, riders: riders.get(p.number) || [],
     });
   }
@@ -1644,8 +1745,11 @@ function labelSuiteLock(lock) {
 
 const lastAttentionErrors = new Map();
 
+// Only the display snapshot can reuse claims from a failed read.
+let displayedPrClaims = new Map();
 async function board() {
-  const sessions = await buildSessions();
+  const scanned = await buildSessions();
+  const sessions = scanned ?? [];
   const locks = (await buildKv('locks')).map(labelSuiteLock);
   const claims = (await buildKv('claims', 'migration-')).sort((a, b) => Number(a.number) - Number(b.number) || a.file.localeCompare(b.file));
   const nowMs = Date.now();
@@ -1676,14 +1780,17 @@ async function board() {
     : { ranAt: new Date(nowMs).toISOString(), ageSec: 0, mainFetchedAt: null, items: [], error: 'worktree scan not ready' };
   out.logStats = computeLogStats(idx, nowMs);
   out.timeline = computeTimeline(sessions, locks, nowMs);
-  out.prs = buildPrs(sessions, out.worktrees.items, nowMs);
+  displayedPrClaims = prClaimFields(scanned, displayedPrClaims);
+  const owners = explicitPrOwners(displayedPrClaims, PR_REPO);
+  const ownershipIncomplete = !scanned || sessions.some((session) => session.error);
+  out.prs = buildPrs(owners, ownershipIncomplete, Date.now());
   const cfRes = cfCache.peek();
   out.conflicts = cfRes.data
     ? { ...cfRes.data, ageSec: Math.max(0, Math.round((nowMs - cfRes.at) / 1000)) }
     : { ranAt: null, ageSec: null, gitVersion: null, error: null, pairsTested: 0, genuineCount: 0, viaMainCount: 0, pairs: [], cleanSessionPairs: [] };
   out.caches = { migrations: { ageSec: out.migrations.ageSec }, worktrees: { ageSec: out.worktrees.ageSec }, prs: { ageSec: out.prs.ageSec }, conflicts: { ageSec: out.conflicts.ageSec } };
   out.landingOrder = buildLandingOrder(out.hotFileOverlaps, out.prs, out.conflicts);
-  try { out.mergeQueue = await buildMergeQueue(sessions, out.worktrees.items, out.prs.items, locks); } catch (e) { out.mergeQueue = mqEmpty(String((e && e.message) || e).slice(0, 200)); }
+  try { out.mergeQueue = await buildMergeQueue(owners, out.prs, locks); } catch (e) { out.mergeQueue = mqEmpty(String((e && e.message) || e).slice(0, 200)); }
 
   const attention = [];
   // Run rules sequentially. Keep other sections usable and tell the operator
@@ -1791,12 +1898,60 @@ let lastPersistAt = 0;
 // Shells, standalone views and CLI clients can request the board concurrently.
 // Share their build and serialized response for 3 s.
 const BOARD_SHARE_MS = 3000;
-let boardShared = { at: 0, value: null, json: '', inflight: null };
+let boardShared = { until: 0, version: -1, value: null, json: '', inflight: null };
+
+function withholdUnverifiedReadiness(board, isVerified) {
+  const verified = new Set();
+  for (const pr of board.prs?.items ?? []) {
+    if (isVerified(pr)) verified.add(pr.number);
+    else pr.inventoryObservedAt = null;
+  }
+  const queue = board.mergeQueue;
+  for (const row of queue?.queue ?? []) {
+    if (verified.has(row.number)) continue;
+    row.status = 'needs-work';
+    row.blockers = [...new Set(['PR inventory unverified', ...(row.blockers ?? [])])];
+  }
+  if (queue?.counts) {
+    queue.counts.ready = (queue.queue ?? []).filter((row) => row.status === 'ready').length;
+    queue.counts.landing = (queue.queue ?? []).filter((row) => row.status === 'landing').length;
+  }
+  for (const overlap of board.landingOrder ?? []) {
+    const sessions = overlap.sessions ?? [];
+    const uncertain = sessions.filter((s) => s.pr && !verified.has(s.pr));
+    if (uncertain.length) {
+      for (const session of uncertain) Object.assign(session, { prState: 'unverified', ci: 'unknown' });
+      Object.assign(overlap, landingSuggestion(sessions, overlap.file));
+    }
+  }
+}
+
 function sharedBoard() {
-  if (boardShared.value && Date.now() - boardShared.at < BOARD_SHARE_MS) return Promise.resolve(boardShared);
+  if (boardShared.value && Date.now() < boardShared.until && inventoryVersion === boardShared.version) return Promise.resolve(boardShared);
   if (boardShared.inflight) return boardShared.inflight;
+  const version = inventoryVersion;
   const inflight = board().then((b) => {
-    boardShared = { at: Date.now(), value: b, json: JSON.stringify(b), inflight: null };
+    const now = Date.now();
+    let until = now + BOARD_SHARE_MS;
+    for (const pr of b.prs.items) {
+      if (pr.inventoryObservedAt !== null) until = Math.min(until, pr.inventoryObservedAt + PR_INVENTORY_MAX_AGE_MS);
+    }
+    if (version !== inventoryVersion || now >= until) {
+      // A moving cursor must not starve ordinary GETs. Recheck the rows in
+      // memory and leave the next GET to build the newer inventory.
+      withholdUnverifiedReadiness(b, (pr) => {
+        const entry = usableInventoryEntry(pr.number, now);
+        return entry && entry.observedAt === pr.inventoryObservedAt && entry.row.sha === pr.sha
+          && entry.row.updatedAt === pr.updatedAt && entry.row.draft === pr.draft && entry.row.baseRef === pr.baseRef
+          && entry.ci.checks === pr.checks && entry.ci.awaitingCheckRuns === pr.awaitingCheckRuns;
+      });
+      if (prState.inventoryError) {
+        b.prs.inventoryError = b.prs.error = prState.inventoryError;
+        b.prs.inventoryStatus = prState.inventoryStatus;
+      }
+      until = now;
+    }
+    boardShared = { until, version, value: b, json: JSON.stringify(b), inflight: null };
     return boardShared;
   }, (e) => { boardShared.inflight = null; throw e; });
   boardShared.inflight = inflight;
@@ -1816,7 +1971,7 @@ function sharedTimelineHistory() {
 }
 
 function sendBoard(res, board, cachedJson) {
-  const deadline = githubPollingPaused() ? githubRateLimitUntil : 0;
+  const deadline = githubBackoffDeadline();
   const rateLimited = Boolean(deadline);
   const body = board.prs?.rateLimited === rateLimited
     ? cachedJson ?? JSON.stringify(board)
@@ -1851,6 +2006,7 @@ async function loadBoardCache() {
     const at = Date.parse(j && j.cachedAt);
     if (j && j.board && typeof j.board === 'object' && Number.isFinite(at) && Date.now() - at < BOARD_CACHE_MAX_AGE_MS) {
       if (Array.isArray(j.board.log)) j.board.log = j.board.log.slice(0, BOARD_LOG_LIMIT);
+      withholdUnverifiedReadiness(j.board, () => false);
       staleBoard = { board: j.board, cachedAt: new Date(at).toISOString() };
     }
   } catch { /* no or bad cache: current behaviour */ }
@@ -1867,7 +2023,7 @@ const server = http.createServer(async (req, res) => {
     const { pathname } = url;
     if (req.method === 'POST' && pathname === '/api/post') return await handlePost(req, res);
     if (req.method === 'HEAD' && pathname === '/api/board') {
-      const deadline = githubPollingPaused() ? githubRateLimitUntil : 0;
+      const deadline = githubBackoffDeadline();
       return send(res, 200, 'application/json; charset=utf-8', '', { [PR_RATE_LIMIT_HEADER]: String(deadline) });
     }
     if (req.method !== 'GET') return send(res, 404, 'application/json', JSON.stringify({ error: 'not found' }));
@@ -1876,6 +2032,13 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, 'text/html; charset=utf-8', html);
     }
     if (pathname === '/api/board') {
+      if (url.searchParams.has('publication')) {
+        const numbers = url.searchParams.get('publication').split(',');
+        const prs = await publicationPrs(numbers);
+        // A successful inventory page can already supply live rows during a longer cursor walk.
+        const inventoryStatus = prState.staging?.size ? 200 : prState.inventoryStatus;
+        return jsonReply(res, 200, { prs, ...(numbers.length === 1 && { pr: prs[0] }), inventoryStatus, rateLimitUntil: githubBackoffDeadline() });
+      }
       // Cold start: answer from the persisted snapshot until the first fresh build completes.
       if (!freshBuilt && staleBoard) {
         startFreshBuild();
