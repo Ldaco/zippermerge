@@ -34,10 +34,12 @@ let unreadable = null;
 const ownershipWarnings = [];
 if (limit === 'ownership-reads') {
   console.warn = (...args) => ownershipWarnings.push(args.join(' '));
-  for (const method of ['readFile', 'readdir']) {
+  for (const method of ['readFile', 'stat', 'readdir']) {
     const read = fs[method];
     fs[method] = async (target, ...args) => {
-      if (target === unreadable) throw Object.assign(new Error('EIO reading ' + target), { code: 'EIO' });
+      if (method === unreadable?.method && target === unreadable.path) {
+        throw Object.assign(new Error('EIO during ' + method + ' for ' + target), { code: 'EIO' });
+      }
       return read(target, ...args);
     };
   }
@@ -226,32 +228,35 @@ if (limit === 'inflight-ci') {
     claims('alice', '#1 (open), #2 and #3');
     await startup('open');
     const unique = await snapshot();
-    claims('bob', '#2, and test/repo#3');
+    claims('bob', 'reviewing #1 for alice\nPRs: #2 (open)\nPRs: #10, and test/repo#3');
     const competing = await snapshot();
     result = { unique, competing, publication: (await readPublication(3))?.owner };
   } else {
     claims('alice', '#1');
     claims('bob', '#2');
-    unreadable = statusDir;
+    unreadable = { method: 'readdir', path: statusDir };
     await startup('open');
     const coldDirectory = await snapshot();
     const unavailable = [await readPublication(1)];
-    unreadable = path.join(statusDir, 'bob.md');
+    unreadable = { method: 'readFile', path: path.join(statusDir, 'bob.md') };
     const coldFile = await snapshot();
     unavailable.push(await readPublication(1));
     unreadable = null;
     const warm = await snapshot();
     claims('alice', '#1 #3');
     claims('bob', '#1 #2');
-    unreadable = path.join(statusDir, 'bob.md');
+    unreadable = { method: 'readFile', path: path.join(statusDir, 'bob.md') };
     const warmFile = await snapshot();
     unavailable.push(await readPublication(1));
-    unreadable = statusDir;
+    unreadable = { method: 'stat', path: path.join(statusDir, 'bob.md') };
+    const warmStat = await snapshot();
+    unavailable.push(await readPublication(1));
+    unreadable = { method: 'readdir', path: statusDir };
     const warmDirectory = await snapshot();
     unavailable.push(await readPublication(1));
     unreadable = null;
     const recovered = await snapshot();
-    result = { coldDirectory, coldFile, warm, warmFile, warmDirectory, recovered, unavailable, warnings: ownershipWarnings };
+    result = { coldDirectory, coldFile, warm, warmFile, warmStat, warmDirectory, recovered, unavailable, warnings: ownershipWarnings };
   }
 } else if (limit === 'publication-owner') {
   const status = path.join(process.env.CHAT_DIR, 'status');
@@ -461,16 +466,19 @@ test('explicit PRs lists count unique and competing claims after a comma or conj
 });
 
 test('incomplete ownership scans retain readable and cached claims and withhold publication', (t) => {
-  const { coldDirectory, coldFile, warm, warmFile, warmDirectory, recovered, unavailable, warnings } = runScenario(t, 'ownership-reads');
+  const { coldDirectory, coldFile, warm, warmFile, warmStat, warmDirectory, recovered, unavailable, warnings } = runScenario(t, 'ownership-reads');
   assert.deepEqual(coldFile.owners, ['alice', null, null], 'a first-scan file EIO must not erase healthy sessions');
   assert.deepEqual(coldDirectory, { owners: [null, null, null], incomplete: true });
   assert.equal(coldFile.incomplete, true);
   assert.deepEqual(warm, { owners: ['alice', 'bob', null], incomplete: false });
   assert.deepEqual(warmFile, { owners: ['alice', 'bob', 'alice'], incomplete: true });
+  assert.deepEqual(warmStat, warmFile, 'a file stat EIO must retain the last readable claim');
   assert.deepEqual(warmDirectory, warmFile, 'a directory EIO cannot discard prior claims');
-  assert.deepEqual(unavailable, [null, null, null, null], 'an unreadable session could introduce a competing claim');
+  assert.deepEqual(unavailable, [null, null, null, null, null], 'an unreadable session could introduce a competing claim');
   assert.deepEqual(recovered, { owners: [null, 'bob', 'alice'], incomplete: false });
-  assert.ok(warnings.some((line) => line.includes('bob.md') && line.includes('EIO')), warnings.join('\n'));
+  for (const method of ['readFile', 'stat']) {
+    assert.ok(warnings.some((line) => line.includes('bob.md') && line.includes('EIO during ' + method)), warnings.join('\n'));
+  }
   assert.ok(warnings.some((line) => line.includes('status') && !line.includes('bob.md') && line.includes('EIO')), warnings.join('\n'));
 });
 

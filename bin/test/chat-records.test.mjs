@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const script = fileURLToPath(new URL('../../chat.sh', import.meta.url)).replaceAll('\\', '/');
@@ -250,7 +250,7 @@ test('a delivery ID publishes one log record and survives archival', (t) => {
   const { chat, ok, run } = scratchBoard(t);
   const post = ['post', 'writer', 'note', 'notice text', '--delivery-id', '20000101T000000Z-42'];
   const first = ok(...post).trim();
-  const name = /^POSTED log\/(\d{8}T\d{6}Z_writer_note-42\.md)$/.exec(first)?.[1];
+  const name = /^POSTED log\/(\d{8}T\d{6}Z_writer_note-delivery-42\.md)$/.exec(first)?.[1];
   assert.ok(name, first);
   assert.ok(!name.startsWith('20000101T000000Z'));
   assert.equal(ok(...post).trim(), first);
@@ -276,6 +276,28 @@ test('a stalled archive allows a backoff checkpoint and the next coordinator tic
   const bashEnv = path.join(chat, 'pause-archive.sh').replaceAll('\\', '/');
   writeFileSync(bashEnv, 'mv() { echo "archive move paused"; IFS= read -r release; command mv "$@"; }\n');
   const env = { ...process.env, CHAT_DIR: chat.replaceAll('\\', '/'), ZM_HUMAN: 'human' };
+  const mock = path.join(chat, 'rate-limit.mjs');
+  writeFileSync(mock, [
+    "import childProcess from 'node:child_process';",
+    "import { appendFileSync } from 'node:fs';",
+    "import { syncBuiltinESMExports } from 'node:module';",
+    "import path from 'node:path';",
+    "Date.now = () => Number(process.env.TICK_NOW);",
+    "globalThis.fetch = async (url, { method = 'GET' } = {}) => method === 'HEAD' ? new Response(null) :",
+    "  Response.json({ prs: { fetchedAt: new Date().toISOString(), items: [{ number: 123, owner: 'writer', draft: false }] } });",
+    "const execFile = childProcess.execFile;",
+    "childProcess.execFile = (command, args, opts, callback) => {",
+    "  if (command !== 'gh') return execFile(command, args, opts, callback);",
+    "  appendFileSync(path.join(process.env.CHAT_DIR, 'gh-calls'), args.slice(0, 2).join(' ') + '\\n');",
+    "  queueMicrotask(() => callback(new Error('HTTP 429'), 'HTTP/2 429\\r\\nRetry-After: 3600\\r\\n\\r\\n{}', ''));",
+    "};",
+    "syncBuiltinESMExports();",
+  ].join('\n'));
+  const tick = fileURLToPath(new URL('../coordinator-tick.mjs', import.meta.url));
+  const runTick = (now) => spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, tick, 'coordinator'], {
+    env: { ...env, TICK_NOW: String(now), ZM_PR_REPO: 'example/repo', BOARD_URL: 'http://127.0.0.1:1', ZM_COORDINATOR_DRAIN_SCRIPT: '' },
+    encoding: 'utf8', timeout: 15000, windowsHide: true,
+  });
   const archiving = promisify(execFile)('bash', [script, 'archive'], {
     env: { ...env, BASH_ENV: bashEnv }, timeout: 30000, windowsHide: true,
   });
@@ -283,29 +305,26 @@ test('a stalled archive allows a backoff checkpoint and the next coordinator tic
   try {
     const signal = await Promise.race([paused, archiving.then(() => { throw new Error('archive did not pause'); })]);
     assert.match(String(signal), /archive move paused/);
-    const revision = randomUUID();
-    const rateLimitUntil = Date.now() + 20 * 60 * 1000;
-    const temporary = `coordinator-tick.json.${revision}.tmp`;
-    const stateDir = path.join(chat, 'state');
-    mkdirSync(stateDir, { recursive: true });
-    writeFileSync(path.join(stateDir, temporary), JSON.stringify({ revision, rateLimitUntil, notices: {} }));
-    ok('coordinator-checkpoint', temporary, 'initial');
-    const tick = fileURLToPath(new URL('../coordinator-tick.mjs', import.meta.url));
-    const next = spawnSync(process.execPath, [tick, 'coordinator'], {
-      env: { ...env, ZM_PR_REPO: 'example/repo', BOARD_URL: 'http://127.0.0.1:1', ZM_COORDINATOR_DRAIN_SCRIPT: '' },
-      encoding: 'utf8', timeout: 15000, windowsHide: true,
-    });
+    const now = Date.now();
+    const deadline = now + 3600 * 1000;
+    const state = () => JSON.parse(readFileSync(path.join(chat, 'state', 'coordinator-tick.json'), 'utf8'));
+    const limited = runTick(now);
+    assert.ifError(limited.error);
+    assert.equal(limited.status, 0, limited.stderr);
+    assert.equal(state().rateLimitUntil, deadline);
+    const next = runTick(deadline - 1);
     assert.ifError(next.error);
     assert.equal(next.status, 0, next.stderr);
     assert.match(next.stdout, /skipping during GitHub rate-limit backoff/);
-    assert.equal(JSON.parse(readFileSync(path.join(stateDir, 'coordinator-tick.json'), 'utf8')).rateLimitUntil, rateLimitUntil);
+    assert.equal(state().rateLimitUntil, deadline);
+    assert.equal(readFileSync(path.join(chat, 'gh-calls'), 'utf8'), 'api graphql\n');
   } finally {
     archiving.child.stdin.end('\n');
     await archiving;
   }
   assert.equal(readFileSync(path.join(log, 'archive', name), 'utf8'), record);
   assert.equal(ok('post', 'writer', 'note', 'old delivery', '--delivery-id', '42').trim(), `POSTED log/${name}`);
-  assert.deepEqual(readdirSync(log), ['archive']);
+  assert.deepEqual(readdirSync(log).filter((entry) => entry.includes('_writer_')), []);
 });
 
 test('a keyed delivery has a distinct filename from ordinary collision suffixes', (t) => {
@@ -378,6 +397,20 @@ test('a moving legacy receipt remains idempotent and a receipt I/O error fails c
   assert.deepEqual(readdirSync(path.join(log, 'archive')), [name]);
 });
 
+test('archive preserves both records when an archived name has different content', (t) => {
+  const { chat, run } = scratchBoard(t);
+  const log = path.join(chat, 'log');
+  const name = '20000101T000000Z_writer_note-delivery-42.md';
+  mkdirSync(path.join(log, 'archive'));
+  writeFileSync(path.join(log, name), 'live receipt\n');
+  writeFileSync(path.join(log, 'archive', name), 'archived receipt\n');
+  const result = run('archive');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /conflicting archive record/);
+  assert.equal(readFileSync(path.join(log, name), 'utf8'), 'live receipt\n');
+  assert.equal(readFileSync(path.join(log, 'archive', name), 'utf8'), 'archived receipt\n');
+});
+
 test('concurrent publishers with different clocks append only one record for an ID', async (t) => {
   const { chat, ok } = scratchBoard(t);
   const bashEnv = path.join(chat, 'publisher.sh').replaceAll('\\', '/');
@@ -394,7 +427,7 @@ test('concurrent publishers with different clocks append only one record for an 
   });
   const [first, second] = await Promise.all([publish('20261201T000000Z'), publish('20261201T000001Z')]);
   assert.equal(first.stdout, second.stdout);
-  assert.match(first.stdout, /POSTED log\/20261201T00000[01]Z_writer_note-123456789\.md/);
+  assert.match(first.stdout, /POSTED log\/20261201T00000[01]Z_writer_note-delivery-123456789\.md/);
   assert.equal(readdirSync(path.join(chat, 'log')).filter((name) => name.endsWith('.md')).length, 1);
   assert.match(ok('new', 'reader'), /shared notice/);
   assert.match(ok('new', 'reader'), /NOTHING NEW/);

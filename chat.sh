@@ -402,24 +402,35 @@ ensure_dirs() {
 }
 
 publish_delivery() (
-  local slug=$1 kind=$2 body=$3 delivery=$4 extra=$5 key=$6 file="" candidate s at tmp nonce
+  local slug=$1 kind=$2 body=$3 delivery=$4 extra=$5 key=$6 file="" candidate s at tmp nonce directory suffix receipt_fd
   [[ "$delivery" =~ ^([0-9]{8}T[0-9]{6}Z-)?([0-9]{1,39})$ ]] || die "invalid log delivery ID"
   nonce=${BASH_REMATCH[2]}
-  # Keep the ID check and append together, including when an older publisher
-  # survives a restart. Readers and archival also take this gate.
+  # Keep the ID check and append together, including across a restart.
   lock_gate log-publication
-  for candidate in "$D"/log/????????T??????Z_"$slug"_"$kind"-"$nonce".md \
-    "$D"/log/archive/????????T??????Z_"$slug"_"$kind"-"$nonce".md; do
-    if [ -f "$candidate" ] && valid_log_name "${candidate##*/}"; then
-      file=$candidate
-      break
-    fi
+  local suffixes=("-delivery-$nonce")
+  # Ordinary same-second posts already use -1 through -9. Other bare
+  # decimal suffixes are receipts written before the delivery namespace.
+  if ! [[ "$nonce" =~ ^[1-9]$ ]]; then suffixes+=("-$nonce"); fi
+  for suffix in "${suffixes[@]}"; do
+    for directory in "$D/log" "$D/log/archive"; do
+      for candidate in "$directory"/????????T??????Z_"${slug}_${kind}${suffix}.md"; do
+        valid_log_name "${candidate##*/}" || continue
+        # The archiver may rename the record between globbing and opening.
+        # An open descriptor pins the exact receipt through the comparison.
+        if ! { exec {receipt_fd}< "$candidate"; } 2>/dev/null; then
+          if [ "$directory" != "$D/log" ] || [ -e "$candidate" ]; then die "could not read log receipt ${candidate##*/}"; fi
+          exec {receipt_fd}< "$D/log/archive/${candidate##*/}" || die "could not read archived log receipt ${candidate##*/}"
+        fi
+        file=$candidate
+        break 3
+      done
+    done
   done
   if [ -n "$file" ]; then
     s=${file##*/}; s=${s%%_*}
   else
     s=$(stamp)
-    file="$D/log/${s}_${slug}_${kind}-${nonce}.md"
+    file="$D/log/${s}_${slug}_${kind}-delivery-${nonce}.md"
   fi
   at="${s:0:4}-${s:4:2}-${s:6:2}T${s:9:2}:${s:11:2}:${s:13:2}Z"
   tmp=$(mktemp "$D/log/.post.XXXXXX") || die "could not prepare log entry"
@@ -429,8 +440,8 @@ kind: $kind
 at: $at${extra}
 
 $body" > "$tmp" || die "could not write prepared log entry"
-  if [ -f "$file" ]; then
-    cmp -s -- "$tmp" "$file" || die "could not publish log delivery ${file##*/}"
+  if [ -n "${receipt_fd:-}" ]; then
+    cmp -s -- "$tmp" - <&"$receipt_fd" || die "could not publish log delivery ${file##*/}"
   elif [ -n "$key" ]; then
     CHAT_DIR="$D" node "$HERE/bin/coordinator-publication.mjs" "$key" "$delivery" "$tmp" "$file" || return "$?"
   else
@@ -775,8 +786,13 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
     newest=$last; latest=$seen
     files=()
     for f in "$D"/log/*.md; do
-      if [ ! -f "$f" ] || ! valid_log_name "${f##*/}"; then continue; fi
-      b=${f##*/}; s=${b%%_*}
+      b=${f##*/}
+      valid_log_name "$b" || continue
+      if [ ! -f "$f" ] && [ ! -f "$D/log/archive/$b" ]; then
+        if [ -e "$f" ] || [ -L "$f" ]; then continue; fi
+        die "could not find selected log/$b"
+      fi
+      s=${b%%_*}
       if [[ "$s" < "$last_stamp" ]]; then continue; fi
       if [ "$s" = "$last_stamp" ]; then
         case $'\n'$seen$'\n' in *$'\n'"$b"$'\n'*) continue ;; esac
@@ -797,9 +813,14 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
         batch=("${files[@]:i:32}")
         if ! ln -- "${batch[@]}" "$snapshot/" 2>/dev/null; then
           for f in "${batch[@]}"; do
-            if [ ! -f "$snapshot/${f##*/}" ]; then
-              ln -- "$f" "$snapshot/" 2>/dev/null || cp -- "$f" "$snapshot/"
-            fi
+            b=${f##*/}
+            if [ -f "$snapshot/$b" ]; then continue; fi
+            for source in "$f" "$D/log/archive/$b"; do
+              if [ ! -f "$source" ]; then continue; fi
+              if ln -- "$source" "$snapshot/" 2>/dev/null || cp -- "$source" "$snapshot/" 2>/dev/null; then continue 2; fi
+              if [ -e "$source" ]; then die "could not snapshot $source"; fi
+            done
+            die "could not snapshot log/$b"
           done
         fi
       done
@@ -925,14 +946,23 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
     ;;
 
   archive)
-    lock_gate log-publication
+    lock_gate log-archive
     # Some BSD versions use -d to set the daylight saving time flag.
     cutoff=$(date -u -v-3d +%Y%m%dT%H%M%SZ 2>/dev/null || date -u -d '3 days ago' +%Y%m%dT%H%M%SZ)
     moved=0
     for f in "$D"/log/*.md; do
       if [ ! -e "$f" ]; then continue; fi
       b=${f##*/}
-      if [[ "$b" < "$cutoff" ]]; then mv "$f" "$D/log/archive/"; moved=$((moved + 1)); fi
+      if [[ "$b" < "$cutoff" ]]; then
+        archived="$D/log/archive/$b"
+        if [ -e "$archived" ] || [ -L "$archived" ]; then
+          cmp -s -- "$f" "$archived" || die "conflicting archive record: $b"
+          rm -- "$f"
+        else
+          mv -- "$f" "$archived"
+        fi
+        moved=$((moved + 1))
+      fi
     done
     echo "ARCHIVED $moved entries older than $cutoff"
     ;;

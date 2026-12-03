@@ -5,6 +5,12 @@ export const PR_RATE_LIMIT_BACKOFF_MS = 15 * 60 * 1000;
 export const PR_RATE_LIMIT_HEADER = 'X-Zippermerge-Rate-Limit-Until';
 const RATE_LIMIT_RE = /rate[ -]limit|\bHTTP (?:403|429)\b|secondary|abuse/i;
 
+export function githubAuthenticationFailure(status, message) {
+  if (status === 401 || /\bHTTP 401\b/i.test(message)) return 'HTTP 401';
+  if (/\bbad credentials\b|\bgh auth login\b/i.test(message)) return 'GitHub login required';
+  return null;
+}
+
 export function parsePrRateLimitDeadline(header) {
   if (!/^\d+$/.test(header ?? '')) return null;
   const deadline = Number(header);
@@ -47,8 +53,9 @@ export function requestPrApi(args, opts = {}) {
       const { status, headers, body } = splitResponse(stripVTControlCharacters(String(stdout || '')));
       const ok = !err && status < 400;
       const message = stripVTControlCharacters(String(stderr || err?.message || (status >= 400 ? `HTTP ${status}` : '')));
-      const limited = !ok && (status === 403 || status === 429 || RATE_LIMIT_RE.test(message));
-      resolve({ ok, out: body, err: message, rateLimitUntil: limited ? rateLimitDeadline(headers) : 0 });
+      const authFailure = ok ? null : githubAuthenticationFailure(status, message);
+      const limited = !ok && !authFailure && (status === 403 || status === 429 || RATE_LIMIT_RE.test(message));
+      resolve({ ok, out: body, err: message, authFailure, rateLimitUntil: limited ? rateLimitDeadline(headers) : 0 });
     });
   });
 }
@@ -57,8 +64,8 @@ export async function queryRepository(repo, query, cursor, fields = [], request 
   const [owner, name] = repo.split('/');
   const args = ['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `name=${name}`, ...fields];
   if (cursor) args.push('-f', `endCursor=${cursor}`);
-  const { ok, out, err } = await request(args);
-  if (!ok) throw new Error(err.trim());
+  const { ok, out, err, authFailure } = await request(args);
+  if (!ok) throw Object.assign(new Error(err.trim()), { authFailure });
   const { data, errors } = JSON.parse(out);
   if (errors?.length || !data?.repository) throw new Error(errors?.[0]?.message || 'missing GitHub repository data');
   return data.repository;

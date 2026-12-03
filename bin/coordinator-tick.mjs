@@ -8,9 +8,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CHAT_ROOT, HUMAN, PR_REPO } from './config.mjs';
-import { parsePrRateLimitDeadline, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
+import { githubAuthenticationFailure, parsePrRateLimitDeadline, PR_RATE_LIMIT_HEADER, readDashboardPrRateLimit, requestPrApi } from './github-pr-pages.mjs';
 import { readLandingHold } from './pr-holds.mjs';
-import { checkPrReadiness, dependencySnapshot, loadPrDependencies, PR_REPO_PATTERN } from './pr-readiness.mjs';
+import { checkPrReadiness, dependencySnapshot, loadPrDependencies, PR_REPO_PATTERN, reviewClearanceLookup } from './pr-readiness.mjs';
 
 const run = promisify(execFile);
 const chatScript = fileURLToPath(new URL('../chat.sh', import.meta.url)).replaceAll('\\', '/');
@@ -61,16 +61,21 @@ async function restoreDeliveredNotices(state) {
     }
     delivery.retryId = id;
     delete delivery.id;
-    return { key, id, slug, kind, text, suffix: `_${slug}_${kind}-${match[1]}.md` };
+    const nonce = match[1];
+    const suffixes = [`_${slug}_${kind}-delivery-${nonce}.md`];
+    // In the old format -1 through -9 could also be ordinary same-second posts.
+    if (!/^[1-9]$/.test(nonce)) suffixes.push(`_${slug}_${kind}-${nonce}.md`);
+    return { key, id, slug, kind, text, suffixes };
   });
   await saveState(state);
   let lastAppend = 0;
-  for (const { key, id, slug, kind, text, suffix } of receipts) {
+  for (const { key, id, slug, kind, text, suffixes } of receipts) {
     for (const directory of ['log', 'log/archive']) {
       let content;
       try {
         const folder = path.join(CHAT_ROOT, directory);
-        const file = (await readdir(folder)).find((name) => /^\d{8}T\d{6}Z_/.test(name) && name.slice(16) === suffix);
+        const names = await readdir(folder);
+        const file = suffixes.map((suffix) => names.find((name) => /^\d{8}T\d{6}Z_/.test(name) && name.slice(16) === suffix)).find(Boolean);
         if (!file) continue;
         content = await readFile(path.join(folder, file), 'utf8');
       } catch (error) {
@@ -194,9 +199,25 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
   }
   // Older boards combine inventory and CI errors. Treat that diagnostic conservatively.
   const inventoryError = prs && Object.hasOwn(prs, 'inventoryError') ? prs.inventoryError : prs?.error;
+  const authAlert = async (reason) => {
+    console.error(`coordinator: GitHub authentication failed (${reason})`);
+    await notify('auth', 'alert', 'GitHub authentication failed. Check the coordinator account credentials and rerun the tick.');
+  };
+  const inventoryAuth = githubAuthenticationFailure(0, inventoryError);
+  if (inventoryAuth) {
+    await authAlert(inventoryAuth);
+    return 1;
+  }
   if (!prs?.fetchedAt || inventoryError || !Array.isArray(prs.items)) throw new Error('board has no current pull request data');
+  if (prs.ownershipIncomplete) {
+    console.warn('coordinator: PR ownership scan is incomplete. Retaining delivery history until assignments can be verified.');
+    return 1;
+  }
 
   let dashboardUnavailable = false;
+  let authReported = false;
+  let authenticated = false;
+  let exitCode = 0;
   const request = async (command) => {
     if (state.rateLimitUntil > Date.now()) return { ok: false, err: 'GitHub rate-limit backoff active' };
     const liveDeadline = await readDashboardPrRateLimit(boardUrl);
@@ -208,6 +229,7 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
     if (state.rateLimitUntil > Date.now()) return { ok: false, err: 'dashboard is in GitHub rate-limit backoff' };
     const result = await requestPrApi(command);
     await rememberBackoff(state, result.rateLimitUntil, checkpoint);
+    if (result.ok) authenticated = true;
     return result;
   };
   const owned = new Map(prs.items
@@ -218,16 +240,29 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
   const verifiedReviews = new Set();
   for (const [number, owner] of owned) {
     const dependencies = loadPrDependencies();
-    const { ready, line, findings, head, baseRef, ci, hold } = await checkPrReadiness(PR_REPO, number, {
+    const { ready, line, findings, head, baseRef, ci, hold, authFailure, reviewClearances } = await checkPrReadiness(PR_REPO, number, {
       request, requireCi: Boolean(ciFlag), dependencies,
       landingHold: (baseRef) => readLandingHold(holdsFile, { number, owner, baseRef }),
+      hasReviewClearance: reviewClearanceLookup(CHAT_ROOT, state.reviewClearances ?? []),
     });
-    const snapshot = { repo: PR_REPO, number, owner, head, ready, baseRef, ci, hold,
+    if (reviewClearances.some((id) => !state.reviewClearances?.includes(id))) {
+      state.reviewClearances = [...new Set([...(state.reviewClearances ?? []), ...reviewClearances])];
+      await checkpoint();
+    }
+    const snapshot = { repo: PR_REPO, number, owner, head, ready, baseRef, ci, hold, authFailure,
       dependencies: dependencySnapshot(dependencies, PR_REPO, number) };
     const backingOff = state.rateLimitUntil > Date.now();
+    if (authFailure) {
+      exitCode = 1;
+      if (!authReported) await authAlert(authFailure);
+      authReported = true;
+    } else if (!head && !backingOff && !dashboardUnavailable) {
+      console.error(`coordinator: could not verify ${PR_REPO}#${number}: ${line}`);
+      exitCode = 1;
+    }
     // Publish each completed result before starting another PR. A rate limit
     // during later readiness checks still allows verified findings to be sent.
-    if (head && ((!backingOff && !dashboardUnavailable) || findings !== null)) {
+    if (head && !authFailure && ((!backingOff && !dashboardUnavailable) || findings !== null)) {
       const text = ready ? line : `${line.slice(0, 700)} head=${head}`;
       await notify(number, 'note', `@${owner} ${text} https://github.com/${PR_REPO}/pull/${number}`, snapshot);
     }
@@ -241,16 +276,17 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
     if (dashboardUnavailable) throw new Error('dashboard backoff status is unavailable');
     if (backingOff) {
       await notify('backoff', 'note', 'Coordinator paused after a GitHub rate limit. It will retry after the backoff.');
-      return 0;
+      return exitCode;
     }
   }
   forgetNotice(state, 'backoff');
+  if (authenticated && !exitCode) forgetNotice(state, 'auth');
   for (const key of new Set([...Object.keys(state.notices), ...Object.keys(state.deliveries)])) {
     const number = key.split(':', 1)[0];
-    if (key === 'queue' || activeNotices.has(key) || (owned.has(number) && !verifiedReviews.has(number))) continue;
+    if (key === 'queue' || key === 'auth' || activeNotices.has(key) || (owned.has(number) && !verifiedReviews.has(number))) continue;
     forgetNotice(state, key);
   }
-  return 0;
+  return exitCode;
 }
 
 async function tick(args) {

@@ -22,9 +22,10 @@ function canPublish({ key, id, delivery, record, number, pr, dependencies }) {
   if (number === null) return true; // Local queue and backoff notices.
   const expected = delivery.pr;
   if (!expected?.owner || expected.repo !== PR_REPO || expected.number !== number) return false;
-  if (!pr || String(pr.number) !== number || pr.owner !== expected.owner || pr.draft !== false) return false;
+  if (!pr || pr.ownershipIncomplete || String(pr.number) !== number || pr.owner !== expected.owner || pr.draft !== false) return false;
   if (!expected.head || pr.sha !== expected.head) return false;
   if (key !== number) return true; // Review links carry the head on which the finding was verified.
+  if (expected.authFailure) return false;
   if (!expected.baseRef || pr.baseRef !== expected.baseRef) return false;
   if (JSON.stringify(dependencies) !== JSON.stringify(expected.dependencies)) return false;
   if (expected.hold !== undefined && expected.hold !== pr.hold) return false;
@@ -46,7 +47,7 @@ function canPublish({ key, id, delivery, record, number, pr, dependencies }) {
 // chat.sh holds the publication gate, so the pending ID is fixed while we
 // collect the live PR snapshot. No further reads intervene between decision and append.
 async function publish([key, id, prepared, destination]) {
-  const number = key === 'queue' || key === 'backoff' ? null : key.split(':', 1)[0];
+  const number = ['queue', 'backoff', 'auth'].includes(key) ? null : key.split(':', 1)[0];
   const [state, record, pr] = await Promise.all([
     readFile(path.join(stateDir, 'coordinator-tick.json'), 'utf8').then(JSON.parse),
     readFile(prepared, 'utf8'),

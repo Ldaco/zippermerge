@@ -27,13 +27,13 @@ const BOARD_CACHE_WRITE_EVERY_MS = 60 * 1000;
 const HOST = '127.0.0.1';
 const FILE_RE = /\.(ts|tsx|mjs|js|json|md|sql)$/i;
 
-async function listMd(dir) {
-  try {
-    const names = await readdir(dir, { withFileTypes: true });
-    return names.filter((d) => d.isFile() && d.name.endsWith('.md')).map((d) => d.name).sort();
-  } catch {
-    return [];
-  }
+async function readMdNames(dir) {
+  const names = await readdir(dir, { withFileTypes: true });
+  return names.filter((d) => d.isFile() && d.name.endsWith('.md')).map((d) => d.name).sort();
+}
+
+function listMd(dir) {
+  return readMdNames(dir).catch(() => []);
 }
 
 async function readFileInfo(file) {
@@ -78,6 +78,9 @@ function parseStatus(text) {
       if (!result.fields[key]) {
         result.fields[key] = { value: kv[2].trim(), items: [] };
         result.order.push(key);
+      } else if (key === 'PRs') {
+        // Each explicit field starts a new list, even when the previous field ends in prose.
+        result.fields[key].items.push(kv[2].trim());
       } else {
         result.fields[key].value += (result.fields[key].value ? ' ' : '') + kv[2].trim();
       }
@@ -146,15 +149,22 @@ function hotFileOverlaps(sessions) {
 
 async function buildSessions() {
   const dir = path.join(ROOT, 'status');
+  let names;
+  try {
+    names = await readMdNames(dir);
+  } catch (error) {
+    console.warn(`PR ownership is incomplete because ${dir} could not be listed (${error.message})`);
+    return null;
+  }
   const out = [];
-  for (const name of await listMd(dir)) {
+  for (const name of names) {
     const slug = name.replace(/\.md$/, '');
     try {
       const { text, mtime } = await readFileInfo(path.join(dir, name));
-      let parsed;
-      try { parsed = parseStatus(text); } catch { parsed = { fields: {}, order: [], title: '', updated: '', state: '' }; }
+      const parsed = parseStatus(text);
       out.push({ slug, file: name, mtime, raw: text, ...parsed });
     } catch (e) {
+      console.warn(`PR ownership is incomplete because ${path.join(dir, name)} could not be read (${e.message})`);
       out.push({ slug, file: name, mtime: null, raw: '', fields: {}, order: [], title: '', updated: '', state: '', error: String(e.message) });
     }
   }
@@ -296,7 +306,7 @@ function parseLogName(name) {
   const m = LOG_NAME_RE.exec(name);
   if (!m) return null;
   const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
-  return { name, iso, ms: Date.parse(iso), slug: m[7], kind: m[8].replace(/-\d+$/, '') };
+  return { name, iso, ms: Date.parse(iso), slug: m[7], kind: m[8].replace(/-(?:delivery-)?\d+$/, '') };
 }
 
 function logIndex(names) {
@@ -307,7 +317,8 @@ let timelineLogCache = new Map();
 async function buildTimelineHistory() {
   const nowMs = Date.now();
   const cutoff = nowMs - 4 * 60 * MIN;
-  const [names, sessions] = await Promise.all([listMd(path.join(ROOT, 'log')), buildSessions()]);
+  const [names, scanned] = await Promise.all([listMd(path.join(ROOT, 'log')), buildSessions()]);
+  const sessions = scanned ?? [];
   const nextCache = new Map();
   const records = await pooled(names, 8, async (name) => {
     const canonical = parseLogName(name);
@@ -901,17 +912,30 @@ function* prRefsOutsideAnnotations(line) {
   }
 }
 
-function explicitPrOwners(sessions) {
+function prClaimFields(sessions, previous = new Map()) {
+  if (!sessions) return previous;
+  const claims = new Map();
+  for (const { slug, fields, error } of sessions) {
+    const field = error ? previous.get(slug) : fields.PRs;
+    if (field) claims.set(slug, field);
+  }
+  return claims;
+}
+
+function explicitPrOwners(claims) {
   const owners = new Map();
-  if (sessions.some((session) => session.error)) return owners;
-  for (const { slug, fields } of sessions) {
-    const field = fields.PRs;
-    if (!field) continue;
+  for (const [slug, field] of claims) {
     for (const line of [field.value, ...field.items]) {
+      let afterRef = false;
       for (const ref of prRefsOutsideAnnotations(line)) {
+        if (afterRef && /^and$/i.test(ref)) {
+          afterRef = false;
+          continue;
+        }
         const shorthand = ref.replace(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\/?$/i, '$1#$2');
         const match = /^(?:([\w.-]+\/[\w.-]+))?#([1-9]\d*)$/.exec(shorthand);
         if (!match) break;
+        afterRef = true;
         if (match[1] && match[1].toLowerCase() !== PR_REPO.toLowerCase()) continue;
         const number = Number(match[2]);
         if (!owners.has(number)) owners.set(number, slug);
@@ -928,16 +952,17 @@ async function publicationPr(number) {
   const [sessions, rules] = await Promise.all([
     buildSessions(), readHoldRules(MQ_HOLDS_FILE).catch(() => null),
   ]);
-  if (sessions.some((session) => session.error)) return null;
+  if (!sessions || sessions.some((session) => session.error)) return null;
   const pr = prState.items.find((item) => String(item.number) === number);
   if (!pr || !prState.fetchedAt || prState.inventoryError || Date.now() - prState.at >= PR_EVERY_MS) return null;
-  const owner = explicitPrOwners(sessions).get(pr.number) ?? null;
+  const owner = explicitPrOwners(prClaimFields(sessions)).get(pr.number) ?? null;
   const checks = pr.awaitingCheckRuns ? summarizeCi(null, 'unknown') : pr.checks;
   return { ...pr, owner, checks, hold: rules && holdFor({ ...pr, owner }, rules) };
 }
 
-function buildPrs(owners, nowMs) {
+function buildPrs(owners, ownershipIncomplete, nowMs) {
   return {
+    ownershipIncomplete,
     fetchedAt: prState.fetchedAt,
     ageSec: prState.fetchedAt ? Math.max(0, Math.round((nowMs - prState.at) / 1000)) : null,
     error: prState.inventoryError ?? prState.ciError,
@@ -1087,7 +1112,7 @@ async function refreshConflicts() {
   const wt = (await wtCache.get()).data;
   if (!wt || !wt.items.length) { res.error = 'worktree scan not ready'; return finish(); }
   let sessions = [];
-  try { sessions = await buildSessions(); } catch { /* owners stay unknown */ }
+  try { sessions = await buildSessions() ?? []; } catch { /* owners stay unknown */ }
   const cands = wt.items
     .filter((i) => i.branch !== 'main')
     .map((i) => ({
@@ -1699,8 +1724,11 @@ function labelSuiteLock(lock) {
 
 const lastAttentionErrors = new Map();
 
+// Only the display snapshot can reuse claims from a failed read.
+let displayedPrClaims = new Map();
 async function board() {
-  const sessions = await buildSessions();
+  const scanned = await buildSessions();
+  const sessions = scanned ?? [];
   const locks = (await buildKv('locks')).map(labelSuiteLock);
   const claims = (await buildKv('claims', 'migration-')).sort((a, b) => Number(a.number) - Number(b.number) || a.file.localeCompare(b.file));
   const nowMs = Date.now();
@@ -1731,8 +1759,10 @@ async function board() {
     : { ranAt: new Date(nowMs).toISOString(), ageSec: 0, mainFetchedAt: null, items: [], error: 'worktree scan not ready' };
   out.logStats = computeLogStats(idx, nowMs);
   out.timeline = computeTimeline(sessions, locks, nowMs);
-  const owners = explicitPrOwners(sessions);
-  out.prs = buildPrs(owners, nowMs);
+  displayedPrClaims = prClaimFields(scanned, displayedPrClaims);
+  const owners = explicitPrOwners(displayedPrClaims);
+  const ownershipIncomplete = !scanned || sessions.some((session) => session.error);
+  out.prs = buildPrs(owners, ownershipIncomplete, nowMs);
   const cfRes = cfCache.peek();
   out.conflicts = cfRes.data
     ? { ...cfRes.data, ageSec: Math.max(0, Math.round((nowMs - cfRes.at) / 1000)) }

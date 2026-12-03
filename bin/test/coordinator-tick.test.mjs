@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -18,6 +18,8 @@ function scratchBoard(t) {
   const mock = path.join(root, 'mock.mjs');
   writeFileSync(mock, `
     import childProcess from 'node:child_process';
+    import fs from 'node:fs';
+    import fsp from 'node:fs/promises';
     import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
     import os from 'node:os';
@@ -27,6 +29,24 @@ function scratchBoard(t) {
     const mode = process.env.TEST_COORDINATOR_MODE;
     const root = process.env.CHAT_DIR;
     const replay = JSON.parse(process.env.TEST_COORDINATOR_REPLAY || 'null');
+    const publisher = process.argv[1]?.endsWith('coordinator-publication.mjs');
+    const scheduler = process.argv[1]?.endsWith('coordinator-tick.mjs');
+    const fault = replay?.readFault;
+    if (fault && (publisher || scheduler)) {
+      for (const [module, method] of [[fs, 'readFileSync'], [fsp, 'readFile'], [fsp, 'readdir']]) {
+        const original = module[method];
+        module[method] = function(file, ...args) {
+          const name = typeof file === 'string' ? path.basename(file) : '';
+          const folder = typeof file === 'string' ? path.basename(path.dirname(file)) : '';
+          if ((publisher && (fault === name || (fault === 'prepared record' && name.startsWith('.post.'))))
+            || (scheduler && method === 'readdir' && fault === name + ' listing')
+            || (scheduler && folder + ' receipt' === fault && name.endsWith('.md'))) {
+            throw Object.assign(new Error('injected I/O error: ' + fault), { code: 'EIO' });
+          }
+          return original.call(this, file, ...args);
+        };
+      }
+    }
     if (replay?.noticeTime) {
       globalThis.Date = class extends Date {
         constructor(...args) { super(...(args.length ? args : [replay.noticeTime])); }
@@ -38,6 +58,7 @@ function scratchBoard(t) {
       const target = new URL(url);
       if (target.origin + target.pathname !== 'http://127.0.0.1:4747/api/board') throw new Error('unexpected request');
       const publication = target.searchParams.get('publication');
+      if (publication && fault === 'dashboard') throw new Error('injected dashboard read failure');
       if (method === 'HEAD') {
         const headers = replay?.liveHeaders?.[headCalls++];
         return new Response(null, { headers });
@@ -388,9 +409,10 @@ for (const lookup of ['PR', 'review page', 'dependency']) {
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /authenticat.*401|401.*authenticat/i);
       assert.equal(alerts().length, 1);
-      assert.match(alerts()[0], /authenticat.*401|401.*authenticat/i);
+      assert.match(alerts()[0], /GitHub authentication failed/i);
     }
     assert.match(posts().join('\n'), /@zeta NOT READY .*DIRTY/);
+    assert.ok(!posts().some((post) => post.includes('@alpha NOT READY') && post.includes('401')));
     writeFileSync(path.join(root, 'deps.json'), '{}');
     assert.equal(replay({ board, github: healthy }).status, 0);
     github['example/repo#123'] = { status: 401 };
@@ -409,6 +431,65 @@ test('an unverified PR lookup failure is visible to the scheduler and preserves 
   assert.equal(replay(input).status, 0);
   assert.equal(posts().filter((line) => line.includes('@agent READY')).length, 1);
 });
+
+test('authentication errors reported by the dashboard and direct lookup share one incident', (t) => {
+  const { posts, replay } = scratchBoard(t);
+  const failedInventory = replay({ board: replayBoard(undefined, { inventoryError: 'HTTP 401: Bad credentials' }) });
+  assert.equal(failedInventory.status, 1);
+  assert.match(failedInventory.stderr, /authentication failed.*401/i);
+  const direct = replay({ board: replayBoard(), github: { 'example/repo#123': { status: 401 } } });
+  assert.equal(direct.status, 1);
+  assert.equal(posts().length, 1);
+  assert.match(posts()[0], /kind: alert/);
+});
+
+for (const readFault of ['coordinator-tick.json', 'prepared record', 'deps.json', 'pr-holds.json', 'dashboard']) {
+  test(`an unavailable publication input defers the append: ${readFault}`, (t) => {
+    const { replay, posts } = scratchBoard(t);
+    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+    const failed = replay({ ...input, readFault });
+    const hardError = ['coordinator-tick.json', 'prepared record'].includes(readFault);
+    assert.equal(failed.status, hardError ? 1 : 0, failed.stderr);
+    assert.deepEqual(posts(), []);
+    assert.equal(replay(input).status, 0);
+    assert.equal(posts().length, 1);
+  });
+}
+
+for (const readFault of ['log listing', 'log receipt', 'archive listing', 'archive receipt']) {
+  test(`an unavailable recovery input preserves the pending delivery: ${readFault}`, (t) => {
+    const { root, replay } = scratchBoard(t);
+    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+    assert.equal(replay({ ...input, interruptAfterAppend: true }).status, 71);
+    const log = path.join(root, 'log');
+    const receipt = readdirSync(log).find((name) => name.endsWith('.md'));
+    if (readFault.startsWith('archive')) renameSync(path.join(log, receipt), path.join(log, 'archive', receipt));
+    const failed = replay({ ...input, readFault });
+    assert.equal(failed.status, 1, failed.stderr);
+    assert.match(failed.stderr, /injected I\/O error/);
+    assert.equal(replay(input).status, 0);
+    const files = [...readdirSync(log), ...readdirSync(path.join(log, 'archive'))].filter((name) => name.endsWith('.md'));
+    assert.deepEqual(files, [receipt]);
+  });
+}
+
+for (const [nonce, receipt] of [['1', false], ['9', false], ['10', true]]) {
+  test(`recovery distinguishes an archived bare suffix ${nonce} from a delivery receipt`, (t) => {
+    const { root, replay, posts } = scratchBoard(t);
+    const input = { board: replayBoard(), github: { 'example/repo#123': replayPullRequest() } };
+    assert.equal(replay({ ...input, interruptBeforeAppend: true }).status, 72);
+    const stateFile = path.join(root, 'state', 'coordinator-tick.json');
+    const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+    const delivery = state.deliveries['123'];
+    delivery.id = nonce;
+    writeFileSync(stateFile, JSON.stringify(state));
+    const original = `from: ${delivery.slug}\nkind: ${delivery.kind}\nat: 2000-01-01T00:00:00Z\n\n${delivery.text}\n`;
+    writeFileSync(path.join(root, 'log', 'archive', `20000101T000000Z_coordinator_note-${nonce}.md`), original);
+    assert.equal(replay(input).status, 0);
+    assert.equal(posts().length, receipt ? 0 : 1);
+    if (!receipt) assert.ok(readdirSync(path.join(root, 'log')).some((name) => name.endsWith(`-delivery-${nonce}.md`)));
+  });
+}
 
 for (const cachedOwner of [null, 'alpha']) {
   test(`incomplete ownership preserves history across a restart with cached owner ${cachedOwner}`, (t) => {
