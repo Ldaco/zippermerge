@@ -17,9 +17,9 @@ export function parsePrRateLimitDeadline(header) {
   return Number.isSafeInteger(deadline) ? deadline : null;
 }
 
-export async function readDashboardPrRateLimit(boardUrl) {
+export async function readDashboardPrRateLimit(boardUrl, signal = AbortSignal.timeout(5000)) {
   try {
-    const response = await fetch(boardUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000), redirect: 'error' });
+    const response = await fetch(boardUrl, { method: 'HEAD', signal, redirect: 'error' });
     if (response.ok) return parsePrRateLimitDeadline(response.headers.get(PR_RATE_LIMIT_HEADER));
   } catch { /* no current rate-limit status */ }
   return null;

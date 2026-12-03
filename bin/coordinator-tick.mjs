@@ -227,16 +227,17 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
   let authReported = false;
   let authenticated = false;
   let exitCode = 0;
-  const request = async (command) => {
+  const request = async (command, options) => {
     if (state.rateLimitUntil > Date.now()) return { ok: false, err: 'GitHub rate-limit backoff active' };
-    const liveDeadline = await readDashboardPrRateLimit(boardUrl);
+    const liveDeadline = await readDashboardPrRateLimit(boardUrl, options?.signal);
+    if (options?.signal?.aborted) return { ok: false, err: 'publication review check timed out' };
     if (liveDeadline === null && dashboardDeadline !== null) {
       dashboardUnavailable = true;
       return { ok: false, err: 'dashboard backoff status is unavailable' };
     }
     await rememberBackoff(state, liveDeadline, checkpoint);
     if (state.rateLimitUntil > Date.now()) return { ok: false, err: 'dashboard is in GitHub rate-limit backoff' };
-    const result = await requestPrApi(command);
+    const result = await requestPrApi(command, options);
     await rememberBackoff(state, result.rateLimitUntil, checkpoint);
     if (result.ok) authenticated = true;
     return result;
@@ -252,13 +253,25 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
   }
   const activeNotices = new Set(owned.keys());
   const verifiedReviews = new Set();
+  async function reportCheckError(number, result) {
+    if (result.authFailure) {
+      exitCode = 1;
+      if (!authReported) await authAlert(result.authFailure);
+      authReported = true;
+    } else if (result.permissionDenied || (!result.head && !(state.rateLimitUntil > Date.now()) && !dashboardUnavailable)) {
+      console.error(`coordinator: could not verify ${PR_REPO}#${number}: ${result.line}`);
+      exitCode = 1;
+    }
+  }
   for (const [number, owner] of owned) {
     const dependencies = loadPrDependencies();
-    const { ready, line, findings, head, baseRef, ci, hold, authFailure, permissionDenied, reviewClearances } = await checkPrReadiness(PR_REPO, number, {
-      request, requireCi: Boolean(ciFlag), dependencies,
+    const reviewOptions = { requireCi: Boolean(ciFlag), collectReviewProof: true,
+      hasReviewClearance: reviewClearanceLookup(CHAT_ROOT, state.reviewClearances ?? []) };
+    const checked = await checkPrReadiness(PR_REPO, number, {
+      ...reviewOptions, request, dependencies,
       landingHold: (baseRef) => readLandingHold(holdsFile, { number, owner, baseRef }),
-      hasReviewClearance: reviewClearanceLookup(CHAT_ROOT, state.reviewClearances ?? []),
     });
+    const { ready, line, findings, head, baseRef, ci, hold, authFailure, reviewClearances, reviewProof } = checked;
     if (reviewClearances.some((id) => !state.reviewClearances?.includes(id))) {
       state.reviewClearances = [...new Set([...(state.reviewClearances ?? []), ...reviewClearances])];
       await checkpoint();
@@ -266,19 +279,27 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
     const snapshot = { repo: PR_REPO, number, owner, head, ready, baseRef, ci, hold, authFailure,
       dependencies: dependencySnapshot(dependencies, PR_REPO, number) };
     const backingOff = state.rateLimitUntil > Date.now();
-    if (authFailure) {
-      exitCode = 1;
-      if (!authReported) await authAlert(authFailure);
-      authReported = true;
-    } else if (permissionDenied || (!head && !backingOff && !dashboardUnavailable)) {
-      console.error(`coordinator: could not verify ${PR_REPO}#${number}: ${line}`);
-      exitCode = 1;
-    }
+    await reportCheckError(number, checked);
+    const confirmReview = async () => {
+      if (!reviewProof) return false;
+      // No publication lock is held while querying GitHub. All pages share
+      // this deadline and the normal rate-limit and authentication handling.
+      const checkedAt = Date.now();
+      const signal = AbortSignal.timeout(5000);
+      const fresh = await checkPrReadiness(PR_REPO, number, {
+        ...reviewOptions, request: (command) => request(command, { signal }), dependencies: { byPr: new Map() },
+      });
+      await reportCheckError(number, fresh);
+      if (signal.aborted || !fresh.ready || fresh.head !== head || fresh.baseRef !== baseRef || fresh.ci !== ci
+        || fresh.reviewProof?.updatedAt !== reviewProof.updatedAt || fresh.reviewProof?.digest !== reviewProof.digest) return false;
+      snapshot.reviewProof = { ...reviewProof, checkedAt };
+      return true;
+    };
     // Publish each completed result before starting another PR. A rate limit
     // during later readiness checks still allows verified findings to be sent.
     if (head && !authFailure && ((!backingOff && !dashboardUnavailable) || findings !== null)) {
       const text = ready ? line : `${line.slice(0, 700)} head=${head}`;
-      await notify(number, 'note', `@${owner} ${text} https://github.com/${PR_REPO}/pull/${number}`, snapshot);
+      await notify(number, 'note', `@${owner} ${text} https://github.com/${PR_REPO}/pull/${number}`, snapshot, ready ? confirmReview : null);
     }
     if (findings !== null) verifiedReviews.add(number);
     for (const { id, login, url, advisory } of findings ?? []) {
@@ -288,7 +309,7 @@ async function pollPrs(state, notify, ciFlag, checkpoint) {
       await notify(key, 'note', `@${owner} ${label} on ${PR_REPO}#${number} ${url}`, snapshot);
     }
     if (dashboardUnavailable) throw new Error('dashboard backoff status is unavailable');
-    if (backingOff) {
+    if (state.rateLimitUntil > Date.now()) {
       await notify('backoff', 'note', 'Coordinator paused after a GitHub rate limit. It will retry after the backoff.');
       return exitCode;
     }
@@ -325,7 +346,7 @@ async function tick(args) {
     pendingCheckpoint = pendingCheckpoint.catch(() => {}).then(() => saveState(state));
     return pendingCheckpoint;
   };
-  const notify = async (key, kind, text, pr = null) => {
+  const notify = async (key, kind, text, pr = null, confirm = null) => {
     const pending = state.deliveries[key];
     const lastHead = state.noticeHeads?.[key];
     if (state.notices[key] === text && (!lastHead || lastHead === pr?.head)) {
@@ -340,6 +361,10 @@ async function tick(args) {
     const sameNotice = pending?.text === text && pending.kind === kind && pending.slug === slug
       && (!pendingHead || pendingHead === pr?.head);
     const id = sameNotice ? pending.retryId ?? pending.id : newDeliveryId();
+    if (confirm && !await confirm()) {
+      console.log(`coordinator: deferred notice ${key} because current review evidence could not confirm it`);
+      return;
+    }
     const delivery = { id, slug, kind, text, pr, requireCi: Boolean(ciFlag) };
     state.deliveries[key] = delivery;
     await checkpoint();

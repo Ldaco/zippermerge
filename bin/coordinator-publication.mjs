@@ -49,6 +49,11 @@ function canPublishPr(kind, expected, pr, dependencies, requireCi) {
     return expected.ci === null || expected.ci === 'SUCCESS' || expected.ci === 'none';
   }
   if (expected.ready !== true || !Array.isArray(dependencies?.refs) || expected.hold !== '' || pr.hold !== '') return false;
+  const proof = expected.reviewProof;
+  if (!proof || !/^[a-f0-9]{64}$/.test(proof.digest) || !proof.updatedAt || pr.updatedAt !== proof.updatedAt
+    || !Number.isSafeInteger(proof.checkedAt)) return false;
+  const age = Date.now() - proof.checkedAt;
+  if (age < 0 || age > 10000) return false;
   if (!checks || ![checks.checkRuns, checks.commitStatus].every((part) => part === 'success' || part === 'none')) return false;
   return requireCi === false || checks.total > 0 || checks.commitStatus === 'success';
 }

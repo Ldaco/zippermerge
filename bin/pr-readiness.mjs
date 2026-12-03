@@ -14,7 +14,7 @@ const PAGE_INFO = 'pageInfo { hasNextPage endCursor }';
 const THREADS = `
   ${PAGE_INFO}
   nodes {
-    isResolved
+    id isResolved
     comments(first: 1) { nodes { replyTo { id } pullRequestReview { id } } }
   }
 `;
@@ -34,13 +34,13 @@ function pullRequestQuery(fields, paginated = false) {
 }
 
 const READINESS_QUERY = pullRequestQuery(`
-  state isDraft mergeStateStatus headRefOid baseRefName reviewDecision author { login }
+  state isDraft mergeStateStatus headRefOid baseRefName updatedAt reviewDecision author { login }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
   reviewThreads(first: 100) { ${THREADS} }
   reviews(first: 100) { ${REVIEWS} }
 `);
-const THREADS_QUERY = pullRequestQuery(`headRefOid reviewThreads(first: 100, after: $endCursor) { ${THREADS} }`, true);
-const REVIEWS_QUERY = pullRequestQuery(`headRefOid reviews(first: 100, after: $endCursor) { ${REVIEWS} }`, true);
+const THREADS_QUERY = pullRequestQuery(`headRefOid updatedAt reviewThreads(first: 100, after: $endCursor) { ${THREADS} }`, true);
+const REVIEWS_QUERY = pullRequestQuery(`headRefOid updatedAt reviews(first: 100, after: $endCursor) { ${REVIEWS} }`, true);
 const MERGED_QUERY = pullRequestQuery('merged');
 
 class PrHeadChangedError extends Error {}
@@ -216,7 +216,7 @@ async function summarizeReviews(reviewPages, head, prAuthor, history) {
   return { bodyReviews, inlineCandidates, changesRequestedBy: [...changesRequestedBy], findings, reviewClearances };
 }
 
-async function readReviewEvidence(repo, number, request, hasReviewClearance) {
+async function readReviewEvidence(repo, number, request, hasReviewClearance, collectReviewProof) {
   const fetchPage = (query, cursor) => fetchPullRequest(repo, number, query, cursor, request);
   const pr = await fetchPage(READINESS_QUERY);
   const author = pr.author?.login;
@@ -224,16 +224,26 @@ async function readReviewEvidence(repo, number, request, hasReviewClearance) {
   const head = pr.headRefOid;
   if (!head) throw new Error('GitHub returned no head commit to verify reviews');
 
-  function pages(field, query) {
-    return connectionPages(pr[field], async (cursor) => {
+  let updatedAt = typeof pr.updatedAt === 'string' && Number.isFinite(Date.parse(pr.updatedAt)) ? pr.updatedAt : null;
+  const digest = collectReviewProof && updatedAt ? createHash('sha256').update(JSON.stringify([head, author, pr.reviewDecision])) : null;
+  async function* pages(field, query) {
+    const connection = connectionPages(pr[field], async (cursor) => {
       const page = await fetchPage(query, cursor);
       if (page.headRefOid !== head) throw new PrHeadChangedError('PR head changed while reading GitHub data; rerun the check');
+      if (page.updatedAt !== updatedAt) updatedAt = null;
       return page[field];
     });
+    for await (const nodes of connection) {
+      if (digest) {
+        for (const node of nodes) digest.update(JSON.stringify([field, node]));
+      }
+      yield nodes;
+    }
   }
 
   const reviews = await summarizeReviews(pages('reviews', REVIEWS_QUERY), head, author.toLowerCase(), { repo, number, hasReviewClearance });
-  return { pr, head, reviews, threadPages: pages('reviewThreads', THREADS_QUERY) };
+  return { pr, head, reviews, threadPages: pages('reviewThreads', THREADS_QUERY),
+    reviewProof: () => digest && updatedAt ? { updatedAt, digest: digest.digest('hex') } : null };
 }
 
 async function checkReadiness({ pr, head, reviews, threadPages }, requireCi) {
@@ -278,7 +288,7 @@ async function checkReadiness({ pr, head, reviews, threadPages }, requireCi) {
 
 // A null findings value means the review history could not be verified. An
 // empty array means the history was verified and there are no active findings.
-export async function checkPrReadiness(repo, number, { request, requireCi, dependencies, landingHold, hasReviewClearance = () => false }) {
+export async function checkPrReadiness(repo, number, { request, requireCi, dependencies, landingHold, hasReviewClearance = () => false, collectReviewProof = false }) {
   const ref = `${repo}#${number}`;
   const blockers = dependencies.error ? [dependencies.error] : [];
   let findings = null;
@@ -290,7 +300,7 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
   let authFailure = null;
   let permissionDenied = false;
   try {
-    const evidence = await readReviewEvidence(repo, number, request, hasReviewClearance);
+    const evidence = await readReviewEvidence(repo, number, request, hasReviewClearance, collectReviewProof);
     head = evidence.head;
     baseRef = evidence.pr.baseRefName;
     findings = evidence.reviews.findings;
@@ -316,7 +326,7 @@ export async function checkPrReadiness(repo, number, { request, requireCi, depen
     if (hold) blockers.push(errorReason(hold));
     if (!blockers.length) {
       return {
-        ready: true, head, baseRef, ci, hold,
+        ready: true, head, baseRef, ci, hold, reviewProof: evidence.reviewProof(),
         line: `READY ${ref} head=${evidence.head.slice(0, 7)} realReviews=${realReviews} CI=${ci}`, findings, reviewClearances,
       };
     }

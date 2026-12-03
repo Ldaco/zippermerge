@@ -114,20 +114,20 @@ in_list() {
 }
 
 take_file_lock() {
-  local fd=$1 wait_seconds=$2
+  local fd=$1 wait_seconds=$2 access=${3:-write}
   if command -v flock >/dev/null 2>&1; then
     flock -x -w "$wait_seconds" "$fd"
   elif command -v perl >/dev/null 2>&1; then
     # Git Bash ships Perl, including flock(), but lacks the flock command.
     perl -MFcntl=:flock -MErrno -e '
-      open my $gate, ">&=", $ARGV[0] or die "open gate descriptor: $!\n";
+      open my $gate, ($ARGV[2] eq "read" ? "<&=" : ">&="), $ARGV[0] or die "open gate descriptor: $!\n";
       for (my $left = $ARGV[1] * 20 || 1; $left > 0; $left--) {
         exit 0 if flock($gate, LOCK_EX | LOCK_NB);
         die "flock: $!\n" unless $!{EWOULDBLOCK} || $!{EAGAIN} || $!{EINTR};
         select undef, undef, undef, 0.05 if $left > 1;
       }
       exit 1;
-    ' "$fd" "$wait_seconds"
+    ' "$fd" "$wait_seconds" "$access"
   else
     return 127
   fi
@@ -136,12 +136,23 @@ take_file_lock() {
 # Keep the active record in place until its ownership or age has been checked.
 # All three lock commands take this gate before reading or changing that record.
 lock_gate() {
-  local name=$1 wait_seconds=${2:-5} retry=${3:-0} gate status=0
+  local name=$1 wait_seconds=${2:-5} retry=${3:-0} gate status=0 access=write
   gate="$D/locks/.$name.change.lock"
   # Keep the same file for every caller. The OS releases the lock when the
   # last inherited descriptor closes, including after a crash or forced exit.
-  exec {gate_fd}>> "$gate" || die "could not open the change gate for $name: $gate"
-  take_file_lock "$gate_fd" "$wait_seconds" || status=$?
+  if [ ! -e "$gate" ]; then
+    # The empty gate is shared infrastructure. Its parent directory and default
+    # ACL govern board access even if the creating process has a private umask.
+    if ! (umask 022; set -C; : > "$gate") 2>/dev/null && [ ! -f "$gate" ]; then
+      die "could not create the change gate for $name: $gate"
+    fi
+  fi
+  if { exec {gate_fd}< "$gate"; } 2>/dev/null; then
+    access=read
+  else
+    exec {gate_fd}>> "$gate" || die "could not open the change gate for $name: $gate"
+  fi
+  take_file_lock "$gate_fd" "$wait_seconds" "$access" || status=$?
   case $status in
     0) return 0 ;;
     1)
@@ -211,7 +222,7 @@ ticket_file() {
 waiter_live() (
   local probe_fd
   exec {probe_fd}< "$1" || exit 1
-  ! take_file_lock "$probe_fd" 0
+  ! take_file_lock "$probe_fd" 0 read
 ) 2>/dev/null
 
 queue_head() {
@@ -821,27 +832,42 @@ expires_epoch: $((now + ttl * 60))"; then break; fi
     if [ ${#files[@]} -gt 0 ]; then
       snapshot=$(mktemp -d "$D/.lastread/.$slug.XXXXXXXXXX")
       trap 'rm -rf -- "$snapshot"' EXIT
-      # Pin the selected records before archive can move them. A board whose
-      # log and markers are on different filesystems needs private copies.
-      # Keep each link command short enough for Git Bash on a large backlog.
+      # Hard links pin records without copying. Where links are unavailable,
+      # pin a bounded batch of open files and copy it outside the publication
+      # gate. The archiver preserves each selected name in log/archive.
       for ((i = 0; i < ${#files[@]}; i += 32)); do
+        if [ -z "$gate_fd" ]; then lock_gate log-publication; fi
         batch=("${files[@]:i:32}")
         if ! ln -- "${batch[@]}" "$snapshot/" 2>/dev/null; then
+          pinned_fds=(); pinned_names=()
           for f in "${batch[@]}"; do
             b=${f##*/}
             if [ -f "$snapshot/$b" ]; then continue; fi
             for source in "$f" "$D/log/archive/$b"; do
               if [ ! -f "$source" ]; then continue; fi
-              if ln -- "$source" "$snapshot/" 2>/dev/null || cp -- "$source" "$snapshot/" 2>/dev/null; then continue 2; fi
+              if ln -- "$source" "$snapshot/" 2>/dev/null; then continue 2; fi
+              if { exec {source_fd}< "$source"; } 2>/dev/null; then
+                pinned_fds+=("$source_fd"); pinned_names+=("$b")
+                continue 2
+              fi
               if [ -e "$source" ]; then die "could not snapshot $source"; fi
             done
             die "could not snapshot log/$b"
           done
+          if [ ${#pinned_fds[@]} -gt 0 ]; then
+            exec {gate_fd}>&-
+            gate_fd=''
+            for j in "${!pinned_fds[@]}"; do
+              source_fd=${pinned_fds[j]}
+              cat <&"$source_fd" > "$snapshot/${pinned_names[j]}" || die "could not copy log/${pinned_names[j]}"
+              exec {source_fd}<&-
+            done
+          fi
         fi
       done
       printf '%s\n' "$latest" > "$snapshot/marker"
     fi
-    exec {gate_fd}>&-
+    if [ -n "$gate_fd" ]; then exec {gate_fd}>&-; fi
     show_locks
     if [ ${#files[@]} -eq 0 ]; then echo "NOTHING NEW since ${last:-the start}"; exit 0; fi
     shown=0

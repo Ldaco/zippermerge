@@ -735,8 +735,12 @@ async function refreshWorktrees(prevData) {
 }
 
 // ---- open PRs (GraphQL inventory, REST CI, background refresh with backoff) ----
-const PR_EVERY_MS = 5 * MIN;
-const prState = { fetchedAt: null, at: 0, inventoryError: null, ciError: null, items: [], inflight: false };
+const PR_INVENTORY_INTERVAL_MS = 4 * MIN;
+const PR_INVENTORY_MAX_AGE_MS = 5 * MIN;
+const PR_CI_BUDGET_MS = 2 * MIN;
+const prState = { fetchedAt: null, at: 0, inventoryError: null, ciError: null, inventory: new Map(), staging: null };
+const queuedCi = new Set();
+const runningCi = new Set();
 let githubRateLimitUntil = 0;
 
 function githubPollingPaused() {
@@ -750,32 +754,65 @@ async function requestDashboardPrApi(args, opts) {
   return result;
 }
 
-async function ghApi(endpoint) {
-  const result = await requestDashboardPrApi(['api', endpoint], { timeout: 20000, maxBuffer: 16 * 1024 * 1024 });
+async function ghApi(endpoint, deadline, pr) {
+  if (!isCurrentCiPr(pr)) throw new Error('PR head is no longer current');
+  const timeout = Math.min(20000, deadline - Date.now());
+  if (timeout <= 0) throw new Error('PR CI lookup timed out');
+  const result = await requestDashboardPrApi(['api', endpoint], { timeout, maxBuffer: 16 * 1024 * 1024 });
   if (!result.ok) throw new Error(result.err.trim().split('\n').slice(0, 3).join(' ').slice(0, 300));
   return result.out;
 }
 
-async function listOpenPrs() {
-  const prs = [];
-  const fields = 'title url isDraft headRefName baseRefName author { login } updatedAt headRefOid';
-  for await (const page of openPullRequestPages(PR_REPO, fields, requestDashboardPrApi)) {
-    for (const p of page) prs.push({
-      number: p.number, title: p.title, url: p.url, draft: Boolean(p.isDraft),
-      headRef: p.headRefName, baseRef: p.baseRefName,
-      author: p.author?.login || null, updatedAt: p.updatedAt, sha: p.headRefOid,
-    });
-  }
-  return prs.reverse(); // The dashboard lists newest first.
+function currentInventoryEntry(number) {
+  return prState.staging?.get(number) ?? (prState.inventoryError ? null : prState.inventory.get(number));
 }
 
-async function fetchCheckRuns(sha, onPartial) {
+function isCurrentCiPr(pr) {
+  return currentInventoryEntry(pr.number)?.ci === pr;
+}
+
+function inventoryRow({ row, ci }) {
+  return { ...row, checks: ci.checks, awaitingCheckRuns: ci.awaitingCheckRuns };
+}
+
+async function stageOpenPrs() {
+  const fields = 'title url isDraft headRefName baseRefName author { login } updatedAt headRefOid';
+  let observedAt;
+  const requestPage = (args, opts) => {
+    observedAt = Date.now();
+    return requestDashboardPrApi(args, opts);
+  };
+  for await (const page of openPullRequestPages(PR_REPO, fields, requestPage)) {
+    const jobs = [];
+    for (const p of page) {
+      const row = {
+        number: p.number, title: p.title, url: p.url, draft: Boolean(p.isDraft),
+        headRef: p.headRefName, baseRef: p.baseRefName,
+        author: p.author?.login || null, updatedAt: p.updatedAt, sha: p.headRefOid,
+      };
+      const previous = currentInventoryEntry(row.number)?.ci;
+      const ci = row.sha && previous?.sha === row.sha ? previous
+        : { number: row.number, sha: row.sha, checks: summarizeCi(null), awaitingCheckRuns: true };
+      if (previous && previous !== ci) queuedCi.delete(previous);
+      prState.staging.set(row.number, { row, ci, observedAt });
+      if (ci.sha && !runningCi.has(ci)) {
+        ci.awaitingCheckRuns = true;
+        jobs.push(ci);
+      }
+    }
+    for (const ci of jobs.reverse()) queuedCi.add(ci);
+    drainCiQueue();
+  }
+}
+
+async function fetchCheckRuns(pr, deadline, onPartial) {
+  const { sha } = pr;
   const pageSize = 100;
   const runs = [];
   const ids = new Set();
   let expected;
   for (let page = 1; ; page++) {
-    const { total_count: total, check_runs: items } = JSON.parse(await ghApi(`repos/${PR_REPO}/commits/${sha}/check-runs?per_page=${pageSize}&page=${page}`));
+    const { total_count: total, check_runs: items } = JSON.parse(await ghApi(`repos/${PR_REPO}/commits/${sha}/check-runs?per_page=${pageSize}&page=${page}`, deadline, pr));
     expected ??= total;
     if (!Number.isSafeInteger(total) || total < 0 || total !== expected
       || !Array.isArray(items) || items.length !== Math.min(pageSize, total - runs.length)) {
@@ -791,56 +828,62 @@ async function fetchCheckRuns(sha, onPartial) {
   }
 }
 
-async function fetchCommitStatus(sha) {
+async function fetchCommitStatus(pr, deadline) {
   // The combined state includes every context. Only fetch one status detail.
-  const { state, total_count: total } = JSON.parse(await ghApi(`repos/${PR_REPO}/commits/${sha}/status?per_page=1`));
+  const { state, total_count: total } = JSON.parse(await ghApi(`repos/${PR_REPO}/commits/${pr.sha}/status?per_page=1`, deadline, pr));
   if (total === 0 && state === 'pending') return 'none';
   if (Number.isSafeInteger(total) && total > 0 && ['success', 'pending', 'failure'].includes(state)) return state;
-  throw new Error(`invalid combined commit status for ${sha}`);
+  throw new Error(`invalid combined commit status for ${pr.sha}`);
+}
+
+async function enrichCi(pr) {
+  const deadline = Date.now() + PR_CI_BUDGET_MS;
+  const recordCiError = (error) => {
+    if (isCurrentCiPr(pr)) prState.ciError ??= String(error?.message || error);
+    return null;
+  };
+  let partialRuns = null;
+  const runs = await fetchCheckRuns(pr, deadline, (page) => {
+    partialRuns = page;
+    pr.checks = summarizeCi(page, 'unknown', false);
+    pr.awaitingCheckRuns = false;
+  }).catch(recordCiError);
+  pr.checks = summarizeCi(runs ?? partialRuns, 'unknown', runs !== null);
+  pr.awaitingCheckRuns = false;
+  const status = await fetchCommitStatus(pr, deadline).catch(recordCiError);
+  pr.checks = summarizeCi(runs ?? partialRuns, status ?? 'unknown', runs !== null);
+}
+
+function drainCiQueue() {
+  while (runningCi.size < 4 && queuedCi.size) {
+    const pr = queuedCi.values().next().value;
+    queuedCi.delete(pr);
+    runningCi.add(pr);
+    enrichCi(pr).finally(() => {
+      runningCi.delete(pr);
+      drainCiQueue();
+    });
+  }
 }
 
 async function refreshPrs() {
-  if (!PR_REPO || prState.inflight) return;
-  prState.inflight = true;
-  const recordCiError = (error) => {
-    prState.ciError ??= String(error?.message || error);
-    return null;
-  };
+  if (!PR_REPO || prState.staging) return;
+  prState.staging = new Map();
+  prState.ciError = null;
+  const started = Date.now();
   try {
-    const base = await listOpenPrs();
-    // Publish inventory once all its pages arrive. CI is enriched separately.
-    const previousByNumber = new Map(prState.items.map((pr) => [pr.number, pr]));
-    prState.items = base.map((pr) => {
-      const previous = previousByNumber.get(pr.number);
-      const checks = pr.sha && previous?.sha === pr.sha ? previous.checks : summarizeCi(null);
-      return { ...pr, checks, awaitingCheckRuns: true };
-    });
-    prState.fetchedAt = new Date().toISOString();
+    await stageOpenPrs();
+    // Only a completed cursor walk confirms that an unseen PR has closed.
+    prState.inventory = prState.staging;
     prState.at = Date.now();
+    prState.fetchedAt = new Date(prState.at).toISOString();
     prState.inventoryError = null;
-    prState.ciError = null;
-    try {
-      await pooled(prState.items, 4, async (pr) => {
-        if (!pr.sha) return;
-        let partialRuns = null;
-        const runs = await fetchCheckRuns(pr.sha, (page) => {
-          partialRuns = page;
-          pr.checks = summarizeCi(page, 'unknown', false);
-          pr.awaitingCheckRuns = false;
-        }).catch(recordCiError);
-        pr.checks = summarizeCi(runs ?? partialRuns, 'unknown', runs !== null);
-        pr.awaitingCheckRuns = false;
-        const status = await fetchCommitStatus(pr.sha).catch(recordCiError);
-        pr.checks = summarizeCi(runs ?? partialRuns, status ?? 'unknown', runs !== null);
-      });
-    } catch (error) {
-      recordCiError(error);
-    }
   } catch (error) {
     prState.inventoryError = String(error?.message || error);
   } finally {
-    prState.inflight = false;
-    schedulePrs(prState.inventoryError ? PR_RATE_LIMIT_BACKOFF_MS : PR_EVERY_MS);
+    prState.staging = null;
+    for (const pr of queuedCi) if (!isCurrentCiPr(pr)) queuedCi.delete(pr);
+    schedulePrs(prState.inventoryError ? PR_RATE_LIMIT_BACKOFF_MS : Math.max(0, started + PR_INVENTORY_INTERVAL_MS - Date.now()));
   }
 }
 
@@ -869,13 +912,13 @@ async function publicationPrs(numbers) {
   const [sessions, rules] = await Promise.all([
     buildSessions(), readHoldRules(MQ_HOLDS_FILE).catch(() => null),
   ]);
-  if (!sessions || sessions.some((session) => session.error) || !prState.fetchedAt
-    || prState.inventoryError || Date.now() - prState.at >= PR_EVERY_MS) return numbers.map(() => null);
+  if (!sessions || sessions.some((session) => session.error)) return numbers.map(() => null);
   const owners = explicitPrOwners(prClaimFields(sessions), PR_REPO);
-  const inventory = new Map(prState.items.map((pr) => [String(pr.number), pr]));
+  const now = Date.now();
   return numbers.map((number) => {
-    const pr = inventory.get(number);
-    if (!pr) return null;
+    const entry = currentInventoryEntry(Number(number));
+    if (!entry?.row.sha || now - entry.observedAt >= PR_INVENTORY_MAX_AGE_MS) return null;
+    const pr = inventoryRow(entry);
     const assignment = prAssignment(owners, pr.number, false);
     const checks = pr.awaitingCheckRuns ? summarizeCi(null, 'unknown') : pr.checks;
     return { ...pr, ...assignment, checks, hold: rules && holdFor({ ...pr, ...assignment }, rules) };
@@ -891,7 +934,9 @@ function buildPrs(owners, ownershipIncomplete, nowMs) {
     inventoryError: prState.inventoryError,
     ciError: prState.ciError,
     rateLimited: githubPollingPaused(),
-    items: prState.items.map((p) => ({ ...p, ...prAssignment(owners, p.number, ownershipIncomplete) })),
+    items: Array.from(prState.inventory.values(), (entry) => ({
+      ...inventoryRow(entry), ...prAssignment(owners, entry.row.number, ownershipIncomplete),
+    })).reverse(), // The dashboard lists newest first.
   };
 }
 

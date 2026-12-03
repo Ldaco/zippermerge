@@ -166,14 +166,8 @@ async function main() {
   }).filter((r) => r.open);
   const tag = (r) => `#${r.number}->${r.base}${r.ci === 'none' ? ' (no CI)' : ''}${r.humansStep ? ` (${r.humansStep})` : ''}`;
 
-  let prev;
-  try { prev = JSON.parse(readFileSync(STATE_FILE, 'utf8')); } catch { /* start with empty post history */ }
-  const prevPosted = prev?.posted;
-  const previousRows = new Map();
-  for (const row of Array.isArray(prev?.rows) ? prev.rows : []) {
-    if (Number.isInteger(row?.number)) previousRows.set(row.number, row);
-  }
-  const deferred = new Set();
+  let prevPosted;
+  try { prevPosted = JSON.parse(readFileSync(STATE_FILE, 'utf8'))?.posted; } catch { /* start with empty post history */ }
   const byOwner = new Map();
   for (const r of rows) {
     const k = r.ownershipState === 'assigned' ? r.owner : '(unowned)';
@@ -218,7 +212,12 @@ async function main() {
       r = await postNudge(text, nonce, expectedRows);
     }
     if (r.deferred) {
-      for (const row of list) deferred.add(row.number);
+      // The guard rejected the group without identifying individual rows.
+      // Keep this pass's blockers and withhold each unconfirmed READY.
+      for (const row of ready) {
+        row.ready = false;
+        row.blockers.push('publication snapshot unverified');
+      }
       summary.splice(summaryStart);
       summary.push(`${owner}: note deferred because the publication snapshot could not confirm the queued readiness`);
       continue;
@@ -230,13 +229,12 @@ async function main() {
   mkdirSync(STATE_DIR, { recursive: true });
   const tmp = `${STATE_FILE}.${randomUUID()}.tmp`;
   try {
-    const savedRows = rows.flatMap((row) => deferred.has(row.number) ? (previousRows.get(row.number) || []) : row);
-    writeFileSync(tmp, JSON.stringify({ at: new Date(nowMs).toISOString(), rows: savedRows, posted }, null, 2));
+    writeFileSync(tmp, JSON.stringify({ at: new Date(nowMs).toISOString(), rows, posted }, null, 2));
     renameSync(tmp, STATE_FILE);
   } finally {
     rmSync(tmp, { force: true });
   }
-  const total = rows.length, readyN = rows.filter((r) => r.ready && !deferred.has(r.number)).length;
+  const total = rows.length, readyN = rows.filter((r) => r.ready).length;
   console.log(`pr-nudge ${new Date(nowMs).toISOString()}: ${readyN}/${total} open PRs ready to squash`);
   console.log(summary.join('\n'));
 }

@@ -75,6 +75,8 @@ const checks = new Map();
 const ciScenario = ['inflight-ci', 'inflight-inventory', 'mixed-errors', 'ci-enrichment-404'].includes(limit);
 let secondCiPass = false;
 const slowSweep = limit.startsWith('slow-sweep-');
+const pagedInventory = limit.startsWith('paged-inventory-');
+let inventoryPage;
 const pendingCi = [];
 const timeoutBudgets = [];
 let inventory;
@@ -108,11 +110,19 @@ cp.execFile = (cmd, args, opts, cb) => {
   };
   if (endpoint.includes('state=open') || endpoint === 'graphql') {
     calls.push('open');
+    if (pagedInventory) {
+      inventoryPage = (nodes, cursor, status = 200) => send({ data: { repository: { pullRequests: {
+        nodes, pageInfo: { hasNextPage: Boolean(cursor), endCursor: cursor },
+      } } } }, status, '', status >= 400 ? 'HTTP ' + status : '');
+      if (!secondCiPass) inventoryPage([{ number: 1, headRefOid: 'sha1' }, { number: 900, headRefOid: 'sha900' }], null);
+      return;
+    }
     if (slowSweep && secondCiPass && limit === 'slow-sweep-inventory-failure') return send({}, 502, '', 'HTTP 502');
     const nodes = slowSweep ? Array.from({ length: 60 }, (_, i) => ({ number: 60 - i, headRefOid: 'sha' + (60 - i) }))
-      : limit === 'ci-budget' ? [{ number: 1, headRefOid: 'sha1' }, { number: 2, headRefOid: 'sha2' }]
+      : ['ci-budget', 'ci-large'].includes(limit) ? [{ number: 1, headRefOid: 'sha1' }, { number: 2, headRefOid: 'sha2' }]
       : ['publication-ci', 'publication-batch', 'ownership-lists', 'ownership-reads'].includes(limit) ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + number, baseRefName: 'main' }))
       : limit === 'publication-owner' ? [{ number: 1, headRefName: 'feature', headRefOid: 'sha1', baseRefName: 'release', isDraft: false }]
+      : limit === 'ci-handoff' ? [{ number: 1, headRefOid: secondCiPass ? 'sha4' : 'sha1' }]
       : limit === 'ci-refresh' ? [1, 2, 3].map((number) => ({ number, headRefOid: 'sha' + (secondCiPass && number === 3 ? 4 : number) }))
       : ciScenario ? Array.from({ length: 7 }, (_, i) => ({ number: 7 - i, headRefOid: 'sha' + (7 - i) })) : [];
     const body = { data: { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: false } } } } };
@@ -139,18 +149,25 @@ cp.execFile = (cmd, args, opts, cb) => {
   if (endpoint.includes('/commits/')) {
     const [, sha, kind] = /commits\/sha(\d+)\/([^?]+)/.exec(endpoint);
     calls.push(kind + ':' + sha);
+    if (limit === 'ci-handoff' && kind === 'status') {
+      if (sha === '1') { checks.set('old-status', () => send({}, 502, '', 'stale head HTTP 502')); return; }
+      return send({ state: 'success', total_count: 1 });
+    }
     if (slowSweep) {
       const body = kind === 'status' ? { state: 'success', total_count: 1 } : { total_count: 0, check_runs: [] };
       pendingCi.push(() => send(body));
       return;
     }
-    if (limit === 'ci-budget' && sha === '1') {
+    if (['ci-budget', 'ci-large'].includes(limit) && sha === '1') {
       timeoutBudgets.push(opts.timeout);
+      const total = limit === 'ci-budget' ? 501 : 201;
+      const delay = limit === 'ci-budget' ? 19000 : 11000;
+      if (kind === 'status' && limit === 'ci-large' && opts.timeout >= delay) return send({ total_count: 1, state: 'success' });
       if (kind === 'status') return cb(new Error('simulated status timeout'), '', 'status timeout');
-      const first = endpoint.endsWith('&page=1');
-      const runs = Array.from({ length: first ? 100 : 1 }, (_, i) => ({ id: first ? i : 100, status: 'completed', conclusion: 'success' }));
-      now += 19000;
-      return send({ total_count: 101, check_runs: runs });
+      const offset = (Number(new URLSearchParams(endpoint.split('?')[1]).get('page')) - 1) * 100;
+      const runs = Array.from({ length: Math.min(100, total - offset) }, (_, i) => ({ id: i + offset, status: 'completed', conclusion: 'success' }));
+      now += delay;
+      return send({ total_count: total, check_runs: runs });
     }
     if (limit === 'publication-batch' && kind === 'check-runs') {
       const conclusion = secondCiPass && sha === '1' ? 'failure' : 'success';
@@ -231,7 +248,15 @@ if (slowSweep) {
   }
   result = { first, last: (await readPublication(60))?.checks.conclusion ?? null,
     inventories: calls.filter((call) => call === 'open').length, error: (await readBoard()).inventoryError };
-} else if (limit === 'ci-budget') {
+} else if (limit === 'ci-handoff') {
+  await startup('open');
+  secondCiPass = true;
+  now += 4 * minute;
+  await fire(timeouts.get(4 * minute));
+  await fire(checks.get('old-status'));
+  const current = await readPublication(1);
+  result = { sha: current?.sha, checks: current?.checks.conclusion, ciError: (await readBoard()).ciError };
+} else if (['ci-budget', 'ci-large'].includes(limit)) {
   await startup('open');
   result = { timeoutBudgets, first: (await readPublication(1))?.checks.commitStatus,
     other: (await readPublication(2))?.checks.conclusion, error: (await readBoard()).ciError };
@@ -253,14 +278,14 @@ if (slowSweep) {
   result = { error, rateLimited };
 } else if (['ci-enrichment-404', 'inventory-502'].includes(limit)) {
   await startup('open');
-  result = { prs: await readBoard(), nextInventoryIn: [5, 15].find((delay) => timeouts.has(delay * minute)) };
+  result = { prs: await readBoard(), nextInventoryIn: [4, 15].find((delay) => timeouts.has(delay * minute)) };
 } else if (limit === 'ci-refresh') {
   const readChecks = async () => (await readBoard()).items.sort((a, b) => a.number - b.number).map(({ checks }) => checks.conclusion);
   await startup('open');
   const before = await readChecks();
   secondCiPass = true;
-  now += 5 * minute;
-  await fire(timeouts.get(5 * minute));
+  now += 4 * minute;
+  await fire(timeouts.get(4 * minute));
   const during = await readChecks();
   await fire(() => checks.get('1')(404));
   now += 3000;
@@ -282,8 +307,8 @@ if (slowSweep) {
   await waiting;
   // Both rows were green when the request began. The first fails during the shared policy read.
   secondCiPass = true;
-  now += 5 * minute;
-  await fire(timeouts.get(5 * minute));
+  now += 4 * minute;
+  await fire(timeouts.get(4 * minute));
   release();
   const after = await pending;
   countPolicyReads = false;
@@ -297,8 +322,8 @@ if (slowSweep) {
   await startup('open');
   const before = await readChecks();
   secondCiPass = true;
-  now += 5 * minute;
-  await fire(timeouts.get(5 * minute));
+  now += 4 * minute;
+  await fire(timeouts.get(4 * minute));
   const beforeRuns = await readChecks();
   await finish('runs');
   const whilePageOpen = (await readPublication(1)).checks;
@@ -443,6 +468,36 @@ if (slowSweep) {
   const observed = (await boardResponse('HEAD')).headers['X-Zippermerge-Rate-Limit-Until'];
   result = { immediate, observed, expected: String(later), calls };
   finishNudge();
+} else if (pagedInventory) {
+  await startup('open');
+  secondCiPass = true;
+  now += 4 * minute;
+  await fire(timeouts.get(4 * minute));
+  const snapshot = async (numbers) => {
+    const { prs } = JSON.parse((await boardResponse('GET', '/api/board?publication=' + numbers.join(','))).body);
+    return prs.map((pr) => pr && [pr.sha, pr.checks.conclusion]);
+  };
+  const nodes = (page) => Array.from({ length: 60 }, (_, i) => {
+    const number = (page - 1) * 60 + i + 1;
+    return { number, headRefOid: 'sha' + (number === 1 ? 1001 : number) };
+  });
+  now += 26000;
+  await fire(() => inventoryPage(nodes(1), 'page1'));
+  const early = await snapshot([1, 60]);
+  for (let page = 2; page <= 12; page++) {
+    now += 26000;
+    await fire(() => inventoryPage(nodes(page), 'page' + page));
+  }
+  const whileOpen = await snapshot([1, 720, 900]);
+  now += 26000;
+  const duplicate = limit === 'paged-inventory-duplicate';
+  const failed = limit === 'paged-inventory-error';
+  await fire(() => inventoryPage([{ number: duplicate ? 1 : 721, headRefOid: duplicate ? 'sha8000' : 'sha721' }], null, failed ? 502 : 200));
+  const final = await snapshot([1, 720, 721, 900]);
+  const board = await readBoard();
+  result = { early, whileOpen, final, firstBoardRow: board.items[0]?.number, size: board.items.length,
+    error: board.inventoryError, newHeadRequests: calls.filter((c) => c === 'check-runs:1001').length,
+    duplicateRequests: calls.filter((c) => c === 'check-runs:8000').length };
 } else {
   const first = ['detail', 'retry-after', 'colored-retry-after', 'reset'].includes(limit) ? 'merged' : limit === 'nudge-deadline' ? 'nudge' : limit;
   await startup(first);
@@ -537,7 +592,7 @@ test('a check-runs 404 is a CI diagnostic alongside the successfully refreshed i
   assert.equal(prs.error, 'HTTP 404');
   assert.equal(prs.items.length, 7);
   assert.equal(prs.items.find(({ number }) => number === 1).checks.conclusion, 'unknown');
-  assert.equal(nextInventoryIn, 5);
+  assert.equal(nextInventoryIn, 4);
 });
 
 test('a failed inventory refresh exposes an inventory error separately from CI', (t) => {
@@ -567,11 +622,20 @@ for (const [scenario, last, error] of [['success', 'success', null], ['inventory
 
 test('CI pagination and status share one bounded per-PR timeout', (t) => {
   const { timeoutBudgets, first, other, error } = runScenario(t, 'ci-budget');
-  assert.equal(timeoutBudgets.length, 3);
-  assert.ok(timeoutBudgets[2] > 0 && timeoutBudgets[2] < timeoutBudgets[0], JSON.stringify(timeoutBudgets));
+  assert.equal(timeoutBudgets.length, 7);
+  assert.ok(timeoutBudgets.at(-1) > 0 && timeoutBudgets.at(-1) < timeoutBudgets[0], JSON.stringify(timeoutBudgets));
   assert.equal(first, 'unknown');
   assert.equal(other, 'none');
   assert.equal(error, 'status timeout');
+});
+
+test('healthy CI with 201 checks can finish its three pages and its status lookup', (t) => {
+  const { first, other, error } = runScenario(t, 'ci-large');
+  assert.deepEqual({ first, other, error }, { first: 'success', other: 'none', error: null });
+});
+
+test('a late CI failure on a replaced head leaves the new inventory and diagnostics intact', (t) => {
+  assert.deepEqual(runScenario(t, 'ci-handoff'), { sha: 'sha4', checks: 'success', ciError: null });
 });
 
 test('a cached board response exposes the current backoff when it starts and expires', (t) => {
@@ -668,6 +732,18 @@ test('HEAD reads the live board backoff without a snapshot body', (t) => {
   assert.equal(deadline, expected);
   assert.equal(body, '');
 });
+
+for (const [ending, error] of [['complete', null], ['error', 'HTTP 502'], ['duplicate', 'invalid open PR list from GitHub']]) {
+  test('slow paginated inventory publishes fresh pages and reconciles ' + ending, (t) => {
+    const actual = runScenario(t, 'paged-inventory-' + ending);
+    assert.deepEqual(actual.early, [['sha1001', 'none'], ['sha60', 'none']], 'a verified page supersedes the previous head and starts CI');
+    assert.deepEqual(actual.whileOpen, [null, ['sha720', 'none'], null], 'only individually fresh pages can authorize publication');
+    assert.deepEqual(actual.final, error ? [null, null, null, null] : [null, ['sha720', 'none'], ['sha721', 'none'], null]);
+    assert.equal(actual.error, error);
+    assert.deepEqual([actual.firstBoardRow, actual.size], error ? [900, 2] : [721, 721]);
+    assert.deepEqual([actual.newHeadRequests, actual.duplicateRequests], [1, 0]);
+  });
+}
 
 test('nudge stderr pauses the dashboard and extends the deadline while the child is running', (t) => {
   const { immediate, observed, expected, calls } = runScenario(t, 'nudge-live');

@@ -228,18 +228,24 @@ for (const fault of ['pause', 'I/O error']) {
     writeFileSync(path.join(log, earlier), 'already read\n');
     ok('new', 'reader');
     writeFileSync(path.join(log, later), 'selected before archive\n');
+    const extra = fault !== 'pause' ? 0 : process.platform === 'linux' ? 70 : 2;
+    for (let i = 0; i < extra; i++) {
+      writeFileSync(path.join(log, `20000101T000001Z_writer_note-${i}.md`), `batch record ${i}\n`);
+    }
     const marker = path.join(chat, '.lastread', 'reader');
     const bashEnv = path.join(chat, 'cross-device.sh').replaceAll('\\', '/');
     writeFileSync(bashEnv, [
-      'exec 7<&0',
+      'exec 7<&0 8>&1',
+      'if [[ "$OSTYPE" == linux* ]]; then ulimit -Sn 64; fi',
       'ln() { return 1; }', // EXDEV for the snapshot-directory link.
       'transfer() {',
       '  if [[ "$TRANSFER_FAULT" == "I/O error" ]]; then return 1; fi',
       '  if [[ ! -e "$CHAT_DIR/transferring" ]]; then',
-      '    : > "$CHAT_DIR/transferring"; echo "transfer paused"; IFS= read -r resume <&7',
+      '    : > "$CHAT_DIR/transferring"; echo "transfer paused" >&8; IFS= read -r resume <&7',
       '  fi',
       '}',
       'cp() { transfer && command cp "$@"; }',
+      'cat() { transfer && command cat "$@"; }',
       'awk() { transfer && command awk "$@"; }',
     ].join('\n'));
     const reading = promisify(execFile)('bash', [script, 'new', 'reader'], {
@@ -267,14 +273,16 @@ for (const fault of ['pause', 'I/O error']) {
       writeFileSync(path.join(stateDir, temporary), JSON.stringify({ revision, rateLimitUntil, notices: {} }));
       ok('coordinator-checkpoint', temporary, 'initial');
       assert.equal(JSON.parse(readFileSync(path.join(stateDir, 'coordinator-tick.json'), 'utf8')).rateLimitUntil, rateLimitUntil);
-      assert.match(ok('archive'), /ARCHIVED 2 entries/);
+      assert.match(ok('archive'), new RegExp(`ARCHIVED ${extra + 2} entries`));
       assert.equal(readFileSync(marker, 'utf8').trim(), earlier);
     } finally {
       reading.child.stdin.end('\n');
       output = (await reading).stdout;
     }
     assert.match(output, /selected before archive/);
-    assert.equal(readFileSync(marker, 'utf8').trim(), later);
+    const lines = output.split(/\r?\n/);
+    for (let i = 0; i < extra; i++) assert.ok(lines.includes(`batch record ${i}`));
+    assert.ok(readFileSync(marker, 'utf8').trim().split(/\r?\n/).includes(later));
   });
 }
 

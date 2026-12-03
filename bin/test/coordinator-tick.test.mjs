@@ -92,7 +92,7 @@ function scratchBoard(t) {
       }
       const pr = {
         number: 123, owner: mode === 'stale-owner' ? 'former-agent' : 'agent', draft: false,
-        sha: 'a'.repeat(40), baseRef: 'main', checks: ${JSON.stringify(successfulChecks)},
+        sha: 'a'.repeat(40), baseRef: 'main', updatedAt: ${JSON.stringify(reviewUpdatedAt)}, checks: ${JSON.stringify(successfulChecks)},
       };
       if (publication) return Response.json({ pr: { ...pr, hold: '' } });
       return Response.json({ meta: { stale: mode === 'stale-owner' }, prs: {
@@ -179,7 +179,7 @@ function scratchBoard(t) {
       const head = 'a'.repeat(40);
       const hasFindings = mode === 'findings' || dependencyError;
       const pullRequest = {
-        state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head, baseRefName: 'main',
+        state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', headRefOid: head, baseRefName: 'main', updatedAt: ${JSON.stringify(reviewUpdatedAt)},
         author: { login: 'agent' }, reviewDecision: null,
         commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } }] },
         reviewThreads: connection(mode === 'review' ? [{ isResolved: false }] : []),
@@ -732,7 +732,7 @@ test('replay: PR A stays READY when PR B hits HTTP 429 and PR C is not queried',
   assert.match(posts().join('\n'), /@agent-a READY example\/repo#123/);
   assert.match(posts().join('\n'), /Coordinator paused after a GitHub rate limit/);
   assert.doesNotMatch(posts().join('\n'), /@agent-[bc]/);
-  assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), 'example/repo#123\nexample/repo#124\n');
+  assert.equal(readFileSync(path.join(root, 'gh-calls'), 'utf8'), 'example/repo#123\nexample/repo#123\nexample/repo#124\n');
   const state = JSON.parse(readFileSync(path.join(root, 'state', 'coordinator-tick.json'), 'utf8'));
   assert.equal(state.rateLimitUntil, replayNow + 1200 * 1000);
 });
@@ -853,16 +853,16 @@ test('a live dashboard deadline between PRs preserves the first result and block
   const board = replayBoard([{ number: 123, owner: 'agent-a' }, { number: 124, owner: 'agent-b' }]);
   const github = { 'example/repo#123': replayPullRequest(), 'example/repo#124': replayPullRequest() };
   const first = replay({ board, github, now: replayNow, headers: { [header]: '0' }, liveHeaders: [
-    { [header]: '0' }, { [header]: String(deadline) },
+    { [header]: '0' }, { [header]: '0' }, { [header]: String(deadline) },
   ] });
   assert.equal(first.status, 0, first.stderr);
   assert.match(posts().join('\n'), /@agent-a READY example\/repo#123/);
   assert.doesNotMatch(posts().join('\n'), /@agent-b/);
   const calls = path.join(root, 'gh-calls');
-  assert.equal(readFileSync(calls, 'utf8'), 'example/repo#123\n');
+  assert.equal(readFileSync(calls, 'utf8'), 'example/repo#123\n'.repeat(2));
   assert.equal(JSON.parse(readFileSync(path.join(root, 'state', 'coordinator-tick.json'), 'utf8')).rateLimitUntil, deadline);
   assert.equal(replay({ board, github, now: deadline - 1 }).status, 0);
-  assert.equal(readFileSync(calls, 'utf8'), 'example/repo#123\n');
+  assert.equal(readFileSync(calls, 'utf8'), 'example/repo#123\n'.repeat(2));
 });
 
 test('a live dashboard deadline stops the next page within the same PR', (t) => {
