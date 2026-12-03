@@ -12,23 +12,14 @@ function list(endpoint) {
 }
 
 const symbolName = /^[A-Za-z_$][\w$.-]*$/;
-const lineCitation = /(?::|#L)[\t ]*\d+(?:[\t ]*[-–—][\t ]*L?\d+)?$/;
+const lineRange = String.raw`(\d+)(?:[\t ]*[-–—][\t ]*L?(\d+))?`;
+const inlineLine = new RegExp(String.raw`(?::|#L)[\t ]*${lineRange}$`);
+const followingLine = new RegExp(String.raw`^[\t ]+(?:near[\t ]+)?lines?[\t ]+${lineRange}(?=$|[\s),.;:])`, 'i');
 
 function locationFile(file) {
   // Ignore topic fingerprints such as coordinator:loop:durability.
   if (!/[./]/.test(file) || !/^(?:[\w.-]+\/)*[\w.-]+$/.test(file)) return null;
   return file.replace(/^(?:\.\/)+/, '');
-}
-
-function citedFile(reference) {
-  return locationFile(reference.replace(lineCitation, ''));
-}
-
-function explicitLocation(value) {
-  const match = /^([^:\s]+):([^:\s]+)$/.exec(value);
-  if (!match || !symbolName.test(match[2])) return null;
-  const file = locationFile(match[1]);
-  return file ? { file, symbol: match[2] } : null;
 }
 
 function codeSpans(markdown) {
@@ -44,22 +35,51 @@ function reportSection(sections, name) {
   return sections.find((section) => heading.test(section))?.replace(heading, '') ?? '';
 }
 
-function wherePairs(where, spans) {
-  const pairs = spans.map(({ value }) => explicitLocation(value)).filter(Boolean);
+function parseCitations(markdown, section) {
+  const spans = codeSpans(markdown);
+  const citations = [];
+  for (const span of spans) {
+    const inline = inlineLine.exec(span.value);
+    const reference = inline ? span.value.slice(0, inline.index) : span.value;
+    const [path, symbol = null, ...extra] = reference.split(':');
+    const file = locationFile(path);
+    if (!file || extra.length || (symbol !== null && !symbolName.test(symbol))) continue;
+
+    const following = followingLine.exec(markdown.slice(span.end));
+    if (following) span.end += following[0].length;
+    const range = inline ?? following;
+    const line = range ? range.slice(1).filter(Boolean).join('-') : null;
+    span.citation = { file, symbol, line };
+    citations.push(span.citation);
+  }
+
+  if (section === 'body') {
+    // Grouped reports can give each finding its own bold label and parenthesized file citation.
+    const labelBeforeFile = /^[\t ]*(?:(?:[-+*]|\d+[.)])[\t ]+)?\*\*`?([^\s`]+)`?[\t ]+[^\r\n(]*\($/;
+    for (const { start, end, citation } of spans) {
+      if (!citation?.line || citation.symbol || markdown[end] !== ')') continue;
+      const lineStart = markdown.lastIndexOf('\n', start - 1) + 1;
+      const label = labelBeforeFile.exec(markdown.slice(lineStart, start));
+      if (label && symbolName.test(label[1])) citations.push({ ...citation, symbol: label[1] });
+    }
+    return citations;
+  }
+
+  // In Where, a neighboring code span can supply the symbol for a file citation.
   const adjacentReferences = /^(?:[\t ]+|[\t ]*[,:(@–—][\t ]*|[\t ]+(?:in|at)[\t ]+)$/i;
   for (let i = 1; i < spans.length; i += 1) {
     const before = spans[i - 1];
     const after = spans[i];
-    if (!adjacentReferences.test(where.slice(before.end, after.start))) continue;
+    if (!adjacentReferences.test(markdown.slice(before.end, after.start))) continue;
 
-    const symbolThenFile = symbolName.test(before.value) && Boolean(after.file);
-    const fileThenSymbol = Boolean(before.file) && symbolName.test(after.value);
+    const symbolThenFile = symbolName.test(before.value) && after.citation?.symbol === null;
+    const fileThenSymbol = before.citation?.symbol === null && symbolName.test(after.value);
     if (symbolThenFile === fileThenSymbol) continue;
 
     const [fileSpan, symbolSpan] = symbolThenFile ? [after, before] : [before, after];
-    pairs.push({ file: fileSpan.file, symbol: symbolSpan.value, lineCited: lineCitation.test(fileSpan.value) });
+    citations.push({ ...fileSpan.citation, symbol: symbolSpan.value });
   }
-  return pairs;
+  return citations;
 }
 
 function summaryCommand(summary, span, pairs, fingerprints, whereFiles) {
@@ -122,28 +142,20 @@ function locations(body) {
   const summary = reportSection(sections, 'Summary');
   const where = reportSection(sections, 'Where');
   const leading = codeSpans(summary)[0];
-  const whereSpans = codeSpans(where).map((span) => ({ ...span, file: citedFile(span.value) }));
-  const whereFiles = new Set(whereSpans.map(({ file }) => file).filter(Boolean));
-
-  const pairs = wherePairs(where, whereSpans);
+  const whereCitations = parseCitations(where, 'where');
+  const whereFiles = new Set(whereCitations.map(({ file }) => file));
+  const pairs = whereCitations.filter(({ symbol }) => symbol !== null);
   const command = summaryCommand(summary, leading, pairs, fingerprintSymbols, whereFiles);
   if (command) add(command.file, command.symbol);
 
   if (!hasFingerprint) {
-    for (const { value } of codeSpans(body)) {
-      const location = explicitLocation(value);
-      if (location) add(location.file, location.symbol);
-    }
-
-    // Grouped reports can give each finding its own bold label and line citation.
-    const labeledLocations = /^[\t ]*(?:(?:[-+*]|\d+[.)])[\t ]+)?\*\*`?([^\s`]+)`?[\t ]+[^\r\n(]*\(`([^`\r\n]+)`([\t ]+(?:near[\t ]+)?lines?[\t ]+\d+(?:[-–—]\d+)?)?\)/gm;
-    for (const [, symbol, reference, lineNote] of body.matchAll(labeledLocations)) {
-      if (symbolName.test(symbol) && (lineNote || lineCitation.test(reference))) add(citedFile(reference), symbol);
+    for (const { file, symbol } of parseCitations(body, 'body')) {
+      if (symbol !== null) add(file, symbol);
     }
   }
 
-  for (const { file, symbol, lineCited } of pairs) {
-    if (!hasFingerprint || lineCited) add(file, symbol);
+  for (const { file, symbol, line } of pairs) {
+    if (!hasFingerprint || line !== null) add(file, symbol);
   }
 
   // Infer the link across sections only when neither section names an explicit pair.
