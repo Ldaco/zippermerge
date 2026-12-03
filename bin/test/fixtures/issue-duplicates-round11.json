@@ -1,0 +1,56 @@
+[
+  {
+    "number": 52,
+    "state": "open",
+    "title": "Associate shell tabs with panels and retain focus on activation",
+    "body": "## Summary\n\nThe shell declares a tab list but lacks tab panels and jumps focus into the child document on activation.\n\n## Where\n\ndashboard/index.html:66–81, 140–166, 337–339\n\n## WCAG criterion\n\n1.3.1 Info and Relationships (A), 2.4.1 Bypass Blocks (A), 2.4.3 Focus Order (A), 4.1.2 Name, Role, Value (A), WAI-ARIA Tabs pattern\n\n## Evidence\n\nOn Graph, ArrowRight leaves focus on Graph. Tab steps through Timeline, Workspace and ATC; all four tabs are in the tab order. No tab has a relationship to a named panel and there is no top-level banner/main or skip mechanism.\n\n## Proposed fix\n\nAdd banner and main landmarks and a visible-on-focus skip link to the active panel. Give each tab an ID and aria-controls. Wrap each iframe in a matching role=tabpanel with aria-labelledby, and use hidden for inactive panels. Implement roving tabindex, arrow/Home/End movement and Enter/Space activation. Remove the unconditional iframe focus from show() so activation keeps focus on its tab.\n\n\n<!-- zm-fp: dashboard/index.html:.tabs:tab-semantics -->\n_Found by bug-hunt agent `ash`._\n"
+  },
+  {
+    "number": 55,
+    "state": "open",
+    "title": "Raise connection, helper, and shortcut text contrast",
+    "body": "## Summary\n\nSeveral normal-size shell text styles fall below 4.5:1.\n\n## Where\n\ndashboard/index.html:12, 29, 38–40, 51–54\n\n## WCAG criterion\n\n1.4.3 Contrast (Minimum) (AA)\n\n## Evidence\n\nComputed contrast for the connection text is 4.08–4.47:1 against the header gradient. Axe-core reports about 4.46:1 for the composer posting hint and count. White shortcut text over the lightened Message agents chip is 4.05:1 normally and 3.53:1 on hover.\n\n## Proposed fix\n\nChange the muted foreground to #526173. Give the Message agents keycap an opaque #194a86 background and white foreground, and replace brightness() with explicit button hover colors that leave the keycap unchanged. Verify all enabled states at 4.5:1 or better.\n\n\n<!-- zm-fp: dashboard/index.html:--text-3:text-contrast -->\n_Found by bug-hunt agent `ash`._\n"
+  },
+  {
+    "number": 57,
+    "state": "open",
+    "title": "Give composer inputs a visible boundary and solid focus ring",
+    "body": "## Summary\n\nThe message textarea boundary and its author-drawn focus outline have insufficient contrast.\n\n## Where\n\ndashboard/index.html:43–48, 57–58\n\n## WCAG criterion\n\n1.4.11 Non-text Contrast (AA), 2.4.7 Focus Visible (AA)\n\n## Evidence\n\nThe #cdd4db border is 1.50:1 against white and 1.42:1 against the modal. The 55%-blue focus outline is about 2.46:1 against the white field and 2.41:1 against the surrounding surface.\n\n## Proposed fix\n\nSet textarea/select and outlined secondary-button borders to #758496 (3.82:1 on white). Replace the translucent focus rule with :focus-visible { outline: 2px solid #174e9e; outline-offset: 2px; }. Use Highlight in forced colors. Verify the ring against both the control and surrounding surface.\n\n\n<!-- zm-fp: dashboard/index.html:.modal:nontext-contrast -->\n_Found by bug-hunt agent `ash`._\n"
+  },
+  {
+    "number": 69,
+    "state": "open",
+    "title": "Make Workspace help and search overlays keyboard-modal",
+    "body": "## Summary\n\nWorkspace overlays leave the shell and underlying view keyboard-active. Shortcut help has no close control or bounded scroll area.\n\n## Where\n\ndashboard/views/workspace.html:233–247, 268–269, 1231–1270\n\n## WCAG criterion\n\n2.4.3 Focus Order (A), 2.4.11 Focus Not Obscured (Minimum) (AA), 1.4.10 Reflow (AA), 4.1.2 Name, Role, Value (A)\n\n## Evidence\n\nOpen Shortcuts and press Tab. Focus moves from the obscured trigger to a background Workspace button. Escape in the palette lands focus on BODY after closing. In a 404px-tall Workspace viewport, help extends to y=539 and the final rows are clipped.\n\n## Proposed fix\n\nUse native named dialogs with visible Close buttons and initial focus inside. Keep the parent header inert while an iframe modal is open, or host the modal in the parent. Restore the opener on cancellation and move to the destination heading after a successful command. Bound dialog height with min()/dvh and overflow:auto; let footer key hints and shortcut rows wrap.\n\n\n<!-- zm-fp: dashboard/views/workspace.html:.back:dialog-modality -->\n_Found by bug-hunt agent `ash`._\n"
+  },
+  {
+    "number": 91,
+    "state": "open",
+    "title": "Keep dashboard header actions visible at 320 CSS pixels",
+    "body": "## Summary\n\nThe fixed 46px, nonwrapping shell bar clips its own controls with body overflow hidden.\n\n## Where\n\ndashboard/index.html:15–37, 66–81\n\n## WCAG criterion\n\n1.4.10 Reflow (AA), 1.4.4 Resize Text (AA)\n\n## Evidence\n\nAt 320 CSS pixels only Graph and Timeline are visible. The Message agents button starts at x=574, outside the viewport, and connection, freeze, alerts and Mockups are also unreachable by pointer. At a 640 CSS-pixel viewport, the button still extends to x=733, reproducing the clipping at a 200% zoom-equivalent viewport for a 1280px window.\n\n## Proposed fix\n\nReplace the single flex row with a responsive header grid. Let primary navigation and status flex-wrap, remove fixed heights and spacer, set min-inline-size:0 on groups, and use a two-column tab grid when needed. Keep the header above a minmax(0,1fr) iframe stage or provide a document-scrolling fallback at short heights. Verify every control stays visible at 320 CSS px and 200% browser zoom.\n\n\n<!-- zm-fp: dashboard/index.html:.bar:reflow -->\n_Found by bug-hunt agent `ash`._\n"
+  },
+  {
+    "number": 94,
+    "state": "open",
+    "title": "Restore a visible focus indicator on Worktrees sort headers",
+    "body": "## Summary\n\nThe sortable header's CSS reset removes its keyboard focus indicator.\n\n## Where\n\n`dashboard/views/workspace.html` lines 208–213, 878–888 at baseline `de9e6bd`.\n\n## WCAG criterion or design practice\n\n2.4.7 Focus Visible.\n\n## Evidence\n\nIn Chromium, Dirty has :focus-visible while its computed outline-style is none. No other focus indicator appears.\n\n## Proposed fix\n\nRemove the all:unset reset and set the needed box properties explicitly. Add a high-contrast :focus-visible outline and ensure it renders inside the sticky header cell when clipped. Tab through every sortable column and verify the current target is visually unambiguous.\n\n\n<!-- zm-fp: dashboard/views/workspace.html:.tbl-th-button:focus-visible -->\n_Found by bug-hunt agent `dune`._\n"
+  },
+  {
+    "number": 97,
+    "state": "open",
+    "title": "Keep focused Worktrees controls below the sticky Workspace toolbar",
+    "body": "## Summary\n\nThe Workspace toolbar and sticky Worktrees header share top:0. While scrolling Worktrees, focused table controls can be completely covered by the toolbar.\n\n## Where\n\n`dashboard/views/workspace.html` lines 58–59, 208–214 and 1123–1126 at baseline `de9e6bd`.\n\n## WCAG criterion\n\n2.4.11 Focus Not Obscured (Minimum).\n\n## Evidence\n\nIn Chromium at 1440×480, move focus up from populated Worktrees rows with Shift+Tab. Multiple focused header buttons sit at y=8–39 while the sticky toolbar occupies y=0–52. An owner chip at y=0–21 is also completely covered. This is separate from the header button’s missing focus indicator in #94.\n\n## Proposed fix\n\nPosition sticky table headers below the toolbar or use one sticky layer. Add scroll-padding-block-start on the actual Workspace scrollport, aligned with the toolbar height, and scroll-margin-block for focusable table content. Verify the first and last table actions with both Tab directions at narrow viewport heights.\n\n\n<!-- zm-fp: dashboard/views/workspace.html:.top+.tbl-th:focus-obscured -->\n_Found by bug-hunt agent `dune`._\n"
+  },
+  {
+    "number": 100,
+    "state": "open",
+    "title": "Workspace sidebar leaves only 120 CSS pixels for content at 400% zoom",
+    "body": "## Summary\nWorkspace keeps a 200 CSS-pixel sidebar at phone widths and high zoom. Overview information becomes clipped or wraps as one-character lines.\n\n## Where\n- `dashboard/views/workspace.html:21–24` and `:257` for the hidden overflow and persistent two-column grid.\n- `dashboard/views/workspace.html:59–68,104–114` for the rigid toolbar, banner and card layout.\n\n## WCAG criterion\n1.4.10 Reflow (AA), and 1.4.4 Resize Text (AA) where the layout hides content.\n\n## Evidence\nAt 320 CSS pixels, the Workspace main pane was 120 px wide and had a 324 px scroll width hidden by `overflow-x:hidden`. At native 400% zoom on a 1280 px viewport, the main pane again measured 120 CSS px. Reproduce by opening Workspace with an in-progress session and long mixed-script work or lock text.\n\n## Proposed fix\nBelow 48rem, use a single-column document layout and replace the persistent sidebar with a labeled, keyboard-operable “Workspace sections” disclosure. Wrap the toolbar, use `minmax(0,1fr)` for banner content, and use `minmax(min(100%,12rem),1fr)` in the stats grid. Keep local horizontal scrolling for true data tables only. Verify section access and full action labels at 320 CSS px, native 200%/400%, and WCAG text spacing.\n\n\n<!-- zm-fp: dashboard/views/workspace.html:.app:reflow -->\n_Found by bug-hunt agent `hazel`._\n"
+  },
+  {
+    "number": 111,
+    "state": "open",
+    "title": "Printed dashboard loses detail inside fixed-height view frames",
+    "body": "## Summary\nThe dashboard shell prints its screen layout, including fixed-height iframe containers and controls. Long board details need an in-flow printable presentation.\n\n## Where\n`dashboard/index.html:14–15,32–34`, `dashboard/views/graph.html:17,123`, and `dashboard/views/workspace.html:21–24,58`.\n\n## WCAG criterion\nBest practice. Useful and legible print and PDF.\n\n## Evidence\nPrint the shell with Timeline active and compare it with printing the direct Timeline URL. The shell print yielded 76 extracted text lines and no matches for two late-session names. Printing the direct Timeline with the same fixture yielded 875 lines and 17 matches for those names. Graph and Workspace also keep fixed-height internal scrollers in their document styles.\n\n## Proposed fix\nProvide a Print board action with a print route or shell-rendered printable DOM from an accepted snapshot. Set print containers to `display:block; block-size:auto; overflow:visible`, suppress tabs/action controls/backdrops, and print a page heading, snapshot timestamp, text summary and repeated table headers. Use text equivalents for diagrams and check the final session/event is present in A4 and Letter PDF output.\n\n\n<!-- zm-fp: dashboard/index.html:.stage:print-layout -->\n_Found by bug-hunt agent `hazel`._\n"
+  }
+]

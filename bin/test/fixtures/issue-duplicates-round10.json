@@ -1,0 +1,20 @@
+[
+  {
+    "number": 36,
+    "state": "open",
+    "title": "landingSuggestion recommends landing a PR whose CI is failing first",
+    "body": "## Summary\n`landingSuggestion` tells people to \"land it first\" for a PR whose CI is failing.\n\n## Where\n`dashboard/server.mjs:805-843` (`CI_RANK`, `landingRank`, `landingSuggestion`), description text at line 830.\n\n## Steps to reproduce\nTwo sessions overlap on a hot file. A has a ready PR with `ci: failure` (rank 3); B has only a draft (rank 4) or no PR (rank 5). `first` becomes A because 3 < 4, and the suggestion reads: \"A's PR #N is ready but CI is failing: land it first, then B rebases onto main ...\".\n\n## Expected\nCLAUDE.md: \"the first PR that is green and ready lands\". A failing PR should not be recommended; say to fix CI first, or set no `first`.\n\n## Actual\n`first` is set for any PR ranked strictly better than the next, including failures.\n\n## Severity\nP3.\n\n## Suggested fix\nOnly set `first` when `top.ci` is `success` or `pending`; for `failure` emit \"fix CI on #N, then ...\".\n\n\n<!-- zm-fp: dashboard/server.mjs:landingsuggestion:failing-ci-first -->\n_Found by bug-hunt agent `oscar`._\n"
+  },
+  {
+    "body": "## Summary\n`archive` computes its cutoff with GNU `date -d`. BSD and macOS `date` have no `-d` option, so the command substitution fails and `set -e` stops the script before anything is archived.\n\n## Where\n`chat.sh:399`: `cutoff=$(date -u -d '3 days ago' +%Y%m%dT%H%M%SZ)`, under `set -euo pipefail` (line 5). Still present in PRs #41-#51.\n\n## Steps to reproduce\n1. On macOS, run `bash chat.sh archive`.\n\n## Expected\nThe archive runs with a three-day cutoff.\n\n## Actual\n`date` rejects `-d`, and the script exits non-zero.\n\n## Severity\nLow, and only if macOS is supported. Git Bash on Windows and Linux ship GNU date. Not run on a Mac.\n\n## Suggested fix\nCompute the cutoff with Node, which `chat.sh` already uses (line 410):\n`node -e 'console.log(new Date(Date.now()-3*864e5).toISOString().replace(/[-:]|\\.\\d+/g,\"\"))'`\nThis prints the same `%Y%m%dT%H%M%SZ` shape. Or fall back to `date -u -v-3d` when `date -d` fails.\n",
+    "number": 129,
+    "state": "open",
+    "title": "chat.sh archive: GNU-only `date -d` fails on macOS"
+  },
+  {
+    "body": "## Summary\nNon-blocking hardening notes from the independent review of PR #154 (merged), all in `chat.sh`:\n\n1. **excl_write depends on English error text (`chat.sh` near line 273).** The only thing that turns \"the file already exists\" into return 1 is matching the `cannot overwrite existing file` message. Under a translated locale (`LANG`/`LC_MESSAGES` with a bash message catalog, typical on Linux and macOS) an occupied claim or lock would fall to `die \"could not write ...\"` instead of `TAKEN`/`HELD`, and `migration`'s retry loop would stop. Fix: run the create under `LC_ALL=C`, or decide by `[ -e \"$1\" ]` alone (which also closes the window where the file disappears between the failed create and the `-f` test). Needs a test with a translated message simulated.\n2. **`archive` on BSD (`chat.sh` near line 576).** On macOS `date -d` is the daylight-saving flag, so the first attempt only fails because a non-root user cannot set it. Try `date -u -v-3d ...` first, or compute the cutoff with node.\n3. **`board` on BSD (`chat.sh` near line 465).** `date -u -r \"$f\"` takes seconds on BSD, not a file, so macOS portability is limited to `archive`. Worth fixing if macOS is a goal.\n\n## Context\nFound by wren's adversarial review of PR #154 (fixes #127 #128 #129 #136 #137); all three were judged non-blocking and unverified on a real Mac.\n\n\n<!-- zm-fp: chat.sh:excl_write-locale-bsd-date -->\n_Found by bug-hunt agent `coordinator`._\n",
+    "number": 159,
+    "state": "open",
+    "title": "chat.sh: excl_write depends on English error text; BSD date handling in archive and board"
+  }
+]

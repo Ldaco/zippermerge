@@ -62,6 +62,29 @@ By default, the CLI accepts successful CI or an absent check rollup (`CI=none`).
 
 To enforce landing order, add an optional `deps.json` alongside `config.env` in the coordination folder (`CHAT_DIR` if set). Keys and dependencies are fully qualified PR references. For example, `{"owner/repo#124": ["owner/repo#123"]}` makes #124 wait for #123 to merge.
 
+## Possible duplicate issues
+
+With `gh` authenticated, scan open issues for matching file-and-symbol pairs:
+
+```bash
+node bin/issue-duplicates.mjs owner/repo
+node bin/issue-duplicates.mjs owner/repo --comment
+```
+
+The scan reads `<!-- zm-fp: path/to/file.ext:symbol:detail -->`. A fingerprint can list multiple symbols for the same file by joining them with `+`. The scan also reads a command at the start of **Summary** or in an opening failure statement such as “Running `chat.sh new` fails.” The command’s file must agree with the files named by the fingerprints and **Where** citations when present. Adjacent symbols and file citations with a line or range in **Where** can add secondary locations. Without a file-and-symbol fingerprint, the scan also reads `path/to/file.ext:symbol`, adjacent symbol and file citations without line numbers in **Where**, and grouped findings with symbol and file citations. If the report gives no explicit pair, a symbol at the start of **Summary** can match the sole file cited in **Where**.
+
+Fingerprint symbols can include CSS selectors such as `.tbl-th` and custom properties such as `--text-3`. In prose, the scanner consults the repository tree to distinguish bare root filenames such as `Makefile` and `chat.sh` from property names such as `prState.error`. A citation can also appear in the visible text of a Markdown link. If Contents access is unavailable, the scanner warns once and continues with fingerprints and citations it can identify from the report. An explicit relative path such as `./Makefile` also identifies the file.
+
+The scan reports every pair of open issues that share a file and symbol. It compares file paths case-sensitively and symbols case-insensitively. It lists all shared locations on one line per pair using the newer issue's spelling. `--comment` posts `possible duplicate of #n` once on the higher-numbered issue for each pair. A reviewer decides whether to close an issue.
+
+The scanner reads open issues in creation order and follows GitHub's next-page links. Before posting, it checks existing comments using GitHub's GraphQL comment cursor. Closing an earlier issue or deleting an earlier comment preserves the continuation point. The scanner checks the target issue's state on each comment page and fetches it again immediately before each POST. It posts only if GitHub confirms the issue is still open.
+
+In `--comment` mode, a failed comment is reported with the issue number. The scan continues with the remaining pairs and exits with status 1 if any comment is still missing because of an error. A denied POST creates a local skip marker for that host, repository, and pair. The next run checks for an existing comment and otherwise skips the denied POST. After unlocking the conversation or changing permissions, remove the marker at the path printed by the CLI to retry. Set `ZM_ISSUE_DUPLICATES_STATE_DIR` to choose a persistent marker directory for scheduled runs.
+
+When GitHub signals a rate limit, the scanner prints a retry time and applies it to reads and writes for the rest of the scan. It still reports matches from pages already read. An incomplete issue list or deferred comment exits with status 1. Rerun after the printed time to finish the scan.
+
+The scan runs on demand and prints candidates for review by default. Issue #116 tracks enabling periodic runs after the owner chooses a host and cadence. For scheduled runs, run one scan at a time per repository and use `--comment` with an account that can post issue comments.
+
 ## Known limits
 
 - The guard runs as a Claude Code hook, not a git hook, so a `git commit` typed in a terminal isn't checked.
